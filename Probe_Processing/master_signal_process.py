@@ -4,7 +4,7 @@ from scipy.signal import find_peaks
 import scipy.io
 from scipy.signal import find_peaks
 
-samples = np.load("probe_readings.npy")
+samples = np.load("Probe_Processing/probe_readings.npy")
 sample_rate = 2e6
 num_samples = 1024 * 1024
 

@@ -3,7 +3,7 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 import scipy.io
 
-samples = np.load("probe_readings.npy")
+samples = np.load("Probe_Processing/probe_readings.npy")
 sample_rate = 2e6
 
 # Extract I and Q components from the complex samples
