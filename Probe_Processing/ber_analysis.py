@@ -1,299 +1,335 @@
 """
-BER analysis pipeline comparing RTL-SDR probe captures against oscilloscope
-ground truth for a 500 kbps CAN signal.
+BER analysis for the inductive CAN probe (RTL-SDR near the CAN lines).
 
-Pipeline (per capture pair):
-  1. Demodulate the probe IQ to an amplitude envelope (DC removal + Butterworth LPF)
-  2. Adaptively binarize both the probe envelope and the scope trace
-  3. Auto-align the two bitstreams via cross-correlation
-  4. Resample both to one bit-decision per 2 us (500 kbps) using majority voting
-  5. Compute the bit error rate between the two resulting bitstreams
-  6. Plot the aligned waveforms and report/save the BER
+How a capture is scored
+  1. Demodulate the IQ samples to an amplitude envelope (DC removal + Butterworth low-pass).
+  2. Find CAN-frame bursts in the envelope (detect_frames).
+  3. Decode each burst. An inductive pickup responds to dV/dt, so the envelope shows a sharp
+     spike on every rising CAN edge and a dip on every falling edge -- it does NOT follow the
+     bus level. edge_events() finds those spikes/dips with adaptive thresholds (scaled to the
+     capture's own spike amplitude) and each one sets the bit state outright (spike -> 1,
+     dip -> 0). The first dip in a burst is the start-of-frame edge, which fixes the 2 us bit
+     grid; each bit is then decided by a majority vote over the samples in its 2 us window.
+  4. Compare every decoded frame against the exact bits the firmware transmits (build_frame:
+     ID + payload + CRC-15 + bit stuffing). The three nodes (IDs 0x10/0x11/0x12) send the same
+     payload, so the ID is treated as irrelevant: only the bits all nodes share (start-of-frame,
+     control field, payload) are scored; the ID and the CRC computed from it are masked out.
+     The generator is validated against the oscilloscope capture (scope_frame_bits).
 
-Run directly to process the default probe/scope pair, or call process_pair()
-for each entry in a list of (probe_path, scope_path, label) to build a
-BER-vs-condition sweep.
+BER = wrong bits / compared bits over all decoded frames (ID-agnostic). ``ber_full`` additionally
+counts the ID and CRC bits, to show what the ID would add.
 """
-
-import os
 
 import numpy as np
 import scipy.io
-import matplotlib.pyplot as plt
-from scipy.signal import butter, filtfilt, correlate
 from scipy.ndimage import uniform_filter1d
+from scipy.signal import butter, filtfilt, find_peaks
 
 BIT_RATE = 500e3
-BIT_PERIOD = 1 / BIT_RATE  # 2 us
+BIT_PERIOD = 1 / BIT_RATE            # 2 us
+PROBE_FS = 2e6
+SAMPLES_PER_BIT = PROBE_FS * BIT_PERIOD   # 4 probe samples per bit
+
+# What the three ToF nodes transmit (see TimeOfFlight_Node*/.ino): same payload, IDs 0x10/0x11/0x12
+PAYLOAD = (0xCA, 0xFE, 0, 0, 0, 0, 0, 0)
 
 
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
 
-def load_probe_iq(path, sample_rate=2e6):
-    samples = np.load(path)
-    return samples, sample_rate
+def load_probe_iq(path):
+    return np.load(path)
 
 
 def load_scope_data(path):
     mat = scipy.io.loadmat(path)
-    time = mat["time"].squeeze()
     data = mat["data"].squeeze()
-    sample_interval = mat["sampleInterval"].squeeze()
-    sample_rate = float(1.0 / sample_interval)
-    return time, data, sample_rate
+    sample_rate = float(1.0 / mat["sampleInterval"].squeeze())
+    return data, sample_rate
 
 
 # ---------------------------------------------------------------------------
-# Step 1: demodulate probe IQ to an envelope
+# Step 1: envelope
 # ---------------------------------------------------------------------------
 
-def demodulate_envelope(samples, sample_rate, cutoff_hz=750e3, order=4):
-    """DC-removal + magnitude + Butterworth low-pass filter."""
-    dc_removed = samples - np.mean(samples)
-    magnitude = np.abs(dc_removed)
-
-    nyquist = sample_rate / 2
-    b, a = butter(order, cutoff_hz / nyquist, btype="low")
-    envelope = filtfilt(b, a, magnitude)
-    return envelope
+def demodulate_envelope(samples, sample_rate=PROBE_FS, cutoff_hz=750e3, order=4):
+    """DC-removal + magnitude + Butterworth low-pass."""
+    magnitude = np.abs(samples - np.mean(samples))
+    b, a = butter(order, cutoff_hz / (sample_rate / 2), btype="low")
+    return filtfilt(b, a, magnitude)
 
 
 # ---------------------------------------------------------------------------
-# Step 2: adaptive thresholding / binarization
+# Step 2: frame bursts
 # ---------------------------------------------------------------------------
 
-def adaptive_binarize(signal, sample_rate, window_bits=10,
-                       noise_window_bits=100, noise_percentile=75, hysteresis_sigma=3.0):
-    """Schmitt-trigger style adaptive binarization.
+def detect_frames(envelope, sample_rate=PROBE_FS, min_frame_us=100, max_frame_us=500,
+                  merge_gap_us=40, threshold_ratio=1.5):
+    """Find CAN-frame bursts: stretches where the envelope's rolling standard deviation
+    exceeds ``threshold_ratio`` x its idle level (the median). Bursts that are too short or
+    long to be a frame (glitches, start-up transient, AGC steps) or that touch either end of
+    the record are dropped. Returns [(start_sample, end_sample), ...]."""
+    window = max(int(round(10 * BIT_PERIOD * sample_rate)), 3) | 1
+    mean = uniform_filter1d(envelope, size=window, mode="nearest")
+    mean_sq = uniform_filter1d(envelope ** 2, size=window, mode="nearest")
+    local_std = np.sqrt(np.maximum(mean_sq - mean ** 2, 0))
+    active = local_std > threshold_ratio * np.median(local_std)
 
-    A short rolling mean (``window_bits``) tracks the slowly-drifting
-    baseline. A noise floor is estimated as the ``noise_percentile`` of the
-    rolling standard deviation over a much longer window
-    (``noise_window_bits``) -- this represents the typical idle-channel
-    noise rather than the larger swings during an active frame. The signal
-    only flips state when it crosses ``local_mean +/- hysteresis_sigma *
-    noise_floor``, so idle-channel noise (which stays within the band)
-    doesn't get binarized as spurious bit transitions, while real
-    bit-amplitude swings (which exceed the band) do.
+    edges = np.diff(np.r_[0, active.astype(np.int8), 0])
+    starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+    if len(starts) == 0:
+        return []
+    merge_gap = merge_gap_us * 1e-6 * sample_rate
+    bursts = [[starts[0], ends[0]]]
+    for start, end in zip(starts[1:], ends[1:]):
+        if start - bursts[-1][1] < merge_gap:
+            bursts[-1][1] = end
+        else:
+            bursts.append([start, end])
+    lo, hi = min_frame_us * 1e-6 * sample_rate, max_frame_us * 1e-6 * sample_rate
+    return [(int(s), int(e)) for s, e in bursts if lo <= e - s <= hi and s > 0 and e < len(envelope)]
+
+
+# ---------------------------------------------------------------------------
+# Step 3: edge decoding
+# ---------------------------------------------------------------------------
+
+def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3):
+    """Locate the spikes (rising CAN edges) and dips (falling edges) in the envelope.
+
+    Works on the smoothed first difference. Per polarity, the detection threshold is ``frac``
+    x the 90th-percentile peak height (so it scales with signal strength), but never below
+    ``floor_k`` x the idle noise. Returns (sample_indices, polarity) with polarity 1 = rising.
     """
-    signal = signal.astype(float)
+    d = np.convolve(np.diff(envelope, prepend=envelope[0]), [0.25, 0.5, 0.25], "same")
+    noise = 1.4826 * np.median(np.abs(d - np.median(d)))
+    idx, pol = [], []
+    for sign, polarity in ((1, 1), (-1, 0)):
+        x = sign * d
+        cand, _ = find_peaks(x, height=floor_k * noise, distance=min_gap)
+        if len(cand) == 0:
+            continue
+        threshold = max(frac * np.percentile(x[cand], 90), floor_k * noise)
+        picked, _ = find_peaks(x, height=threshold, distance=min_gap)
+        idx += list(picked)
+        pol += [polarity] * len(picked)
+    order = np.argsort(idx)
+    return np.array(idx, dtype=int)[order], np.array(pol, dtype=int)[order]
 
-    mean_window = max(int(round(window_bits * BIT_PERIOD * sample_rate)), 3)
-    if mean_window % 2 == 0:
-        mean_window += 1
-    local_mean = uniform_filter1d(signal, size=mean_window, mode="nearest")
 
-    noise_window = max(int(round(noise_window_bits * BIT_PERIOD * sample_rate)), 3)
-    if noise_window % 2 == 0:
-        noise_window += 1
-    m1 = uniform_filter1d(signal, size=noise_window, mode="nearest")
-    m2 = uniform_filter1d(signal ** 2, size=noise_window, mode="nearest")
-    local_std = np.sqrt(np.maximum(m2 - m1 ** 2, 0))
-    noise_floor = np.percentile(local_std, noise_percentile)
+def edge_state(length, idx, pol):
+    """Bit state over time: the polarity of the most recent edge (0 before the first)."""
+    last = np.searchsorted(idx, np.arange(length), side="right") - 1
+    return np.where(last >= 0, pol[np.maximum(last, 0)], 0) if len(idx) else np.zeros(length, dtype=int)
 
-    band = hysteresis_sigma * noise_floor
-    upper = local_mean + band
-    lower = local_mean - band
 
-    bits = np.empty(len(signal), dtype=np.int8)
-    state = signal[0] > local_mean[0]
-    for i in range(len(signal)):
-        if signal[i] > upper[i]:
-            state = True
-        elif signal[i] < lower[i]:
-            state = False
-        bits[i] = state
+def majority_bits(stream, start, samples_per_bit, n_bits):
+    """One decision per bit: majority vote over the samples inside each bit's window
+    (tie -> the sample at the middle of the bit). ``start`` is the first sample of bit 0."""
+    bits = np.empty(n_bits, dtype=int)
+    for k in range(n_bits):
+        a = int(round(start + k * samples_per_bit))
+        b = max(int(round(start + (k + 1) * samples_per_bit)), a + 1)
+        window = stream[a:b]
+        votes = window.sum() * 2 - len(window)
+        bits[k] = 1 if votes > 0 else 0 if votes < 0 else stream[(a + b) // 2]
     return bits
 
 
-# ---------------------------------------------------------------------------
-# Step 3: cross-correlation alignment
-# ---------------------------------------------------------------------------
+def decode_frames(samples, n_bits, threshold_ratio=1.5):
+    """Decode every frame burst in a capture into ``n_bits`` bits.
 
-def align_signals(probe_bits, probe_fs, scope_bits, scope_fs):
-    """Resample both bitstreams to a shared sample rate (over their full,
-    generally *different*, durations), then slide the shorter one across
-    the longer one to find the best-matching window via cross-correlation.
-
-    Returns (probe_aligned, scope_aligned, common_fs).
+    Returns (frames, envelope, state) where each frame is a dict with the burst's sample
+    range, its start-of-frame sample ``sof`` and the decoded ``bits``.
     """
-    common_fs = max(probe_fs, scope_fs)
+    envelope = demodulate_envelope(samples)
+    idx, pol = edge_events(envelope)
+    state = edge_state(len(envelope), idx, pol)
 
-    probe_t = np.arange(len(probe_bits)) / probe_fs
-    scope_t = np.arange(len(scope_bits)) / scope_fs
-
-    probe_up = (np.interp(np.arange(0, probe_t[-1], 1 / common_fs), probe_t, probe_bits) > 0.5).astype(float)
-    scope_up = (np.interp(np.arange(0, scope_t[-1], 1 / common_fs), scope_t, scope_bits) > 0.5).astype(float)
-
-    if len(probe_up) >= len(scope_up):
-        long_sig, short_sig, long_is_probe = probe_up, scope_up, True
-    else:
-        long_sig, short_sig, long_is_probe = scope_up, probe_up, False
-
-    corr = correlate(long_sig - long_sig.mean(), short_sig - short_sig.mean(),
-                      mode="valid", method="fft")
-    best_offset = int(np.argmax(corr))
-
-    long_aligned = long_sig[best_offset: best_offset + len(short_sig)]
-    short_aligned = short_sig
-
-    n = min(len(long_aligned), len(short_aligned))
-    long_aligned, short_aligned = long_aligned[:n], short_aligned[:n]
-
-    if long_is_probe:
-        probe_aligned, scope_aligned = long_aligned, short_aligned
-    else:
-        probe_aligned, scope_aligned = short_aligned, long_aligned
-
-    return probe_aligned.astype(np.int8), scope_aligned.astype(np.int8), common_fs
+    frames = []
+    for start, end in detect_frames(envelope, threshold_ratio=threshold_ratio):
+        falls = idx[(pol == 0) & (idx >= start - 20) & (idx <= end + 20)]
+        if len(falls) == 0:
+            continue
+        sof = int(falls[0])
+        if sof + int(np.ceil(n_bits * SAMPLES_PER_BIT)) + 1 >= len(state):
+            continue
+        frames.append(dict(start=start, end=end, sof=sof, bits=majority_bits(state, sof, SAMPLES_PER_BIT, n_bits)))
+    return frames, envelope, state
 
 
 # ---------------------------------------------------------------------------
-# Step 4: resample to one bit-decision per bit period via majority vote
+# CAN framing: ground truth and CRC check
 # ---------------------------------------------------------------------------
 
-def majority_vote_bits(bits, fs, bit_period=BIT_PERIOD):
-    samples_per_bit = max(int(round(bit_period * fs)), 1)
-    n_bits = len(bits) // samples_per_bit
-    trimmed = bits[: n_bits * samples_per_bit].reshape(n_bits, samples_per_bit)
-    return (trimmed.mean(axis=1) > 0.5).astype(np.int8)
+def crc15(bits):
+    crc = 0
+    for bit in bits:
+        feedback = bit ^ ((crc >> 14) & 1)
+        crc = (crc << 1) & 0x7FFF
+        if feedback:
+            crc ^= 0x4599
+    return crc
+
+
+def stuff(bits):
+    out, run, last = [], 0, None
+    for bit in bits:
+        out.append(bit)
+        run = run + 1 if bit == last else 1
+        last = bit
+        if run == 5:
+            out.append(1 - bit)
+            last, run = 1 - bit, 1
+    return out
+
+
+def destuff(bits):
+    out, run, last, i = [], 0, None, 0
+    while i < len(bits):
+        bit = int(bits[i])
+        out.append(bit)
+        run = run + 1 if bit == last else 1
+        last = bit
+        i += 1
+        if run == 5 and i < len(bits):      # next bit is a stuff bit: drop it
+            last, run = int(bits[i]), 1
+            i += 1
+    return out
+
+
+def build_frame(can_id, data=PAYLOAD):
+    """Exact bits on the bus for a standard CAN frame, SOF through the CRC delimiter (the part
+    driven by the transmitter; ACK/EOF depend on the receivers). Returns (bits, fields) where
+    ``fields`` names the part of the frame each wire bit belongs to (stuff bits take the field of
+    the bit before them): sof / id / ctrl (RTR, IDE, r0, DLC) / data / crc / delim."""
+    bits = [0] + [int(c) for c in f"{can_id:011b}"] + [0, 0, 0] + [int(c) for c in f"{len(data):04b}"]
+    fields = ["sof"] + ["id"] * 11 + ["ctrl"] * 7
+    for byte in data:
+        bits += [int(c) for c in f"{byte:08b}"]
+        fields += ["data"] * 8
+    bits += [int(c) for c in f"{crc15(bits):015b}"]
+    fields += ["crc"] * 15
+
+    out, out_fields, run, last = [], [], 0, None
+    for bit, field in zip(bits, fields):
+        out.append(bit)
+        out_fields.append(field)
+        run = run + 1 if bit == last else 1
+        last = bit
+        if run == 5:
+            out.append(1 - bit)
+            out_fields.append(field)
+            last, run = 1 - bit, 1
+    return out + [1], out_fields + ["delim"]
+
+
+def build_frame_bits(can_id, data=PAYLOAD):
+    return build_frame(can_id, data)[0]
+
+
+def parse_frame(bits):
+    """Decode ID/payload from received (stuffed) bits and check the CRC. None if unparseable."""
+    d = destuff(bits)
+    if len(d) < 19 or d[0] != 0 or d[13] != 0:
+        return None
+    dlc = min(int("".join(map(str, d[15:19])), 2), 8)
+    end = 19 + 8 * dlc
+    if len(d) < end + 15:
+        return None
+    return dict(id=int("".join(map(str, d[1:12])), 2),
+                data=tuple(int("".join(map(str, d[19 + 8 * i:27 + 8 * i])), 2) for i in range(dlc)),
+                crc_ok=int("".join(map(str, d[end:end + 15])), 2) == crc15(d[:end]))
+
+
+def scope_frame_bits(scope_path):
+    """The frame in an oscilloscope capture, decided bit by bit (majority vote) from its start-of-frame
+    edge (clean threshold at the midpoint of the two logic levels; the scope is high-SNR)."""
+    data, fs = load_scope_data(scope_path)
+    lo, hi = np.percentile(data, 2), np.percentile(data, 98)
+    level = (data > (lo + hi) / 2).astype(int)
+    edges = np.where(np.diff(level) != 0)[0] + 1
+    spb = fs * BIT_PERIOD
+    n_bits = int(round((edges[-1] - edges[0]) / spb))
+    return majority_bits(level, edges[0], spb, n_bits)
+
+
+def check_ground_truth(scope_path, can_id=0x10):
+    """Generated frame vs the oscilloscope capture -> (matching_bits, compared_bits)."""
+    truth, scope = build_frame_bits(can_id), scope_frame_bits(scope_path)
+    n = min(len(truth), len(scope))
+    return int(np.sum(np.array(truth[:n]) == scope[:n])), n
 
 
 # ---------------------------------------------------------------------------
-# Step 5: bit error rate
+# Step 4: score a capture
 # ---------------------------------------------------------------------------
 
-def compute_ber(bits_a, bits_b):
-    n = min(len(bits_a), len(bits_b))
-    if n == 0:
-        return float("nan"), 0, 0
-    a, b = bits_a[:n], bits_b[:n]
-    errors = int(np.sum(a != b))
-    return errors / n, errors, n
+NODE_IDS = (0x10, 0x11, 0x12)   # the three ToF nodes: same payload, different ID (and therefore CRC)
+TRUTH, MASK = {}, {}
+for _id in NODE_IDS:
+    _bits, _fields = build_frame(_id)
+    TRUTH[_id] = np.array(_bits)
+    # ID-agnostic scoring: only the bits every node shares. The ID field differs by design and the
+    # CRC is computed from the ID, so both are excluded (the CRC delimiter is a fixed 1 and excluded too).
+    MASK[_id] = np.array([f in ("sof", "ctrl", "data") for f in _fields])
+N_BITS = max(len(t) for t in TRUTH.values())
 
 
-# ---------------------------------------------------------------------------
-# Step 6: plotting
-# ---------------------------------------------------------------------------
+def closest_truth(bits, id_agnostic=True):
+    """Which node's frame ``bits`` most resembles, and the errors against it.
 
-def plot_results(probe_env, probe_fs, probe_bits, scope_data, scope_fs, scope_bits,
-                  probe_sym, scope_sym, title="", save_path=None):
-    fig, axes = plt.subplots(4, 1, figsize=(12, 12))
-
-    t_probe = np.arange(len(probe_env)) / probe_fs
-    axes[0].plot(t_probe, probe_env, label="Probe envelope", color="tab:blue")
-    axes[0].plot(np.arange(len(probe_bits)) / probe_fs, probe_bits * probe_env.max(),
-                  label="Probe binarized", color="tab:cyan", alpha=0.5)
-    axes[0].set_title(f"Probe envelope & binarization {title}")
-    axes[0].set_xlabel("Time (s)")
-    axes[0].legend()
-
-    t_scope = np.arange(len(scope_data)) / scope_fs
-    axes[1].plot(t_scope, scope_data, label="Scope data", color="tab:orange")
-    axes[1].plot(np.arange(len(scope_bits)) / scope_fs, scope_bits * np.max(scope_data),
-                  label="Scope binarized", color="tab:red", alpha=0.5)
-    axes[1].set_title("Scope data & binarization")
-    axes[1].set_xlabel("Time (s)")
-    axes[1].legend()
-
-    n = min(len(probe_sym), len(scope_sym))
-    t_sym = np.arange(n) * BIT_PERIOD
-    axes[2].step(t_sym, probe_sym[:n], where="post", label="Probe bits")
-    axes[2].step(t_sym, scope_sym[:n] + 1.2, where="post", label="Scope bits (offset)")
-    axes[2].set_title("Aligned bitstreams (500 kbps)")
-    axes[2].set_xlabel("Time (s)")
-    axes[2].legend()
-
-    mismatches = probe_sym[:n] != scope_sym[:n]
-    axes[3].step(t_sym, probe_sym[:n], where="post", label="Probe bits", color="tab:blue")
-    axes[3].step(t_sym, scope_sym[:n], where="post", label="Scope bits", color="tab:orange",
-                  linestyle="--", alpha=0.8)
-    axes[3].fill_between(t_sym, 0, 1, where=mismatches, step="post",
-                          color="red", alpha=0.2, label="Mismatch")
-    axes[3].set_title(f"Overlaid bitstreams (BER = {mismatches.mean():.3f})")
-    axes[3].set_xlabel("Time (s)")
-    axes[3].set_ylim(-0.2, 1.2)
-    axes[3].legend()
-
-    fig.tight_layout()
-    if save_path:
-        fig.savefig(save_path, dpi=150)
-    return fig
+    id_agnostic=True  compares only the ID-independent bits (SOF, control, payload) and never looks
+                      at the ID or CRC, so the ID cannot cause an error. Returns (node, errors, bits compared).
+    id_agnostic=False compares the whole frame including ID and CRC.
+    """
+    best = None
+    for node in NODE_IDS:
+        truth = TRUTH[node]
+        mask = MASK[node] if id_agnostic else np.ones(len(truth), dtype=bool)
+        errors = int(np.sum((bits[:len(truth)] != truth) & mask))
+        rate = errors / mask.sum()
+        if best is None or rate < best[0]:
+            best = (rate, node, errors, int(mask.sum()))
+    return best[1:]
 
 
-# ---------------------------------------------------------------------------
-# Pipeline driver
-# ---------------------------------------------------------------------------
-
-# Probe captures tend to be long, mostly-idle records: a wide noise-floor
-# window (~100 bit periods) at a high percentile robustly characterizes the
-# idle-channel noise without being skewed by the brief active frames.
-DEFAULT_PROBE_BINARIZE_KWARGS = dict(window_bits=10, noise_window_bits=100,
-                                      noise_percentile=75, hysteresis_sigma=3.0)
-
-# Scope captures tend to be short and continuously "busy": a narrow
-# (~1 bit period) noise-floor window at a low percentile avoids mistaking
-# real bit-amplitude swings for noise.
-DEFAULT_SCOPE_BINARIZE_KWARGS = dict(window_bits=10, noise_window_bits=1,
-                                      noise_percentile=25, hysteresis_sigma=3.0)
+def frame_ok(bits):
+    """A frame decoded correctly: valid CRC, a real node ID and the known payload."""
+    parsed = parse_frame(bits)
+    return bool(parsed and parsed["crc_ok"] and parsed["id"] in NODE_IDS and parsed["data"] == PAYLOAD)
 
 
-def process_pair(probe_path, scope_path, label="capture", output_dir=".",
-                  probe_sample_rate=2e6, cutoff_hz=750e3, filter_order=4,
-                  probe_binarize_kwargs=None, scope_binarize_kwargs=None,
-                  show_plot=True):
-    """Run the full demod -> binarize -> align -> bit-decision -> BER
-    pipeline on a single probe/scope capture pair."""
-    probe_binarize_kwargs = {**DEFAULT_PROBE_BINARIZE_KWARGS, **(probe_binarize_kwargs or {})}
-    scope_binarize_kwargs = {**DEFAULT_SCOPE_BINARIZE_KWARGS, **(scope_binarize_kwargs or {})}
+def score_capture(samples, threshold_ratio=1.5):
+    """Decode every frame in a capture and score it.
 
-    probe_samples, probe_fs = load_probe_iq(probe_path, probe_sample_rate)
-    _, scope_data, scope_fs = load_scope_data(scope_path)
-
-    probe_env = demodulate_envelope(probe_samples, probe_fs, cutoff_hz, filter_order)
-
-    probe_bits = adaptive_binarize(probe_env, probe_fs, **probe_binarize_kwargs)
-    scope_bits = adaptive_binarize(scope_data, scope_fs, **scope_binarize_kwargs)
-
-    probe_aligned, scope_aligned, common_fs = align_signals(probe_bits, probe_fs, scope_bits, scope_fs)
-
-    probe_sym = majority_vote_bits(probe_aligned, common_fs)
-    scope_sym = majority_vote_bits(scope_aligned, common_fs)
-
-    ber, errors, n = compute_ber(probe_sym, scope_sym)
-    print(f"[{label}] BER = {ber:.6f} ({errors}/{n} bits)")
-
-    save_path = os.path.join(output_dir, f"{label}_alignment.png")
-    fig = plot_results(probe_env, probe_fs, probe_bits, scope_data, scope_fs, scope_bits,
-                        probe_sym, scope_sym, title=f"({label})", save_path=save_path)
-    if show_plot:
-        plt.show()
-    else:
-        plt.close(fig)
-
-    return {"label": label, "ber": ber, "errors": errors, "n_bits": n}
+    Headline BER (``ber``): ID-agnostic -- wrong bits / compared bits over the SOF, control and
+    payload bits only. ``ber_full`` is the same frames scored over the whole frame, ID and CRC
+    included, against the closest node frame; it is reported to show what the ID would add.
+    """
+    frames, envelope, state = decode_frames(samples, N_BITS, threshold_ratio)
+    for f in frames:
+        f["node"], f["errors"], f["n_bits"] = closest_truth(f["bits"])
+        f["node_full"], f["errors_full"], f["n_bits_full"] = closest_truth(f["bits"], id_agnostic=False)
+        f["ok"] = frame_ok(f["bits"])          # stricter, independent check: valid CRC + known ID + payload
+        f["perfect"] = f["errors"] == 0        # no wrong bits among the scored (ID-agnostic) bits
+    errors, n_bits = sum(f["errors"] for f in frames), sum(f["n_bits"] for f in frames)
+    errors_full, n_bits_full = sum(f["errors_full"] for f in frames), sum(f["n_bits_full"] for f in frames)
+    return dict(frames=frames, envelope=envelope, state=state, n_frames=len(frames),
+                n_ok=sum(f["ok"] for f in frames), n_perfect=sum(f["perfect"] for f in frames),
+                errors=errors, n_bits=n_bits,
+                ber=errors / n_bits if n_bits else float("nan"),
+                errors_full=errors_full, n_bits_full=n_bits_full,
+                ber_full=errors_full / n_bits_full if n_bits_full else float("nan"))
 
 
-if __name__ == "__main__":
-    here = os.path.dirname(os.path.abspath(__file__))
-    repo_root = os.path.dirname(here)
-
-    captures = [
-        {
-            "probe_path": os.path.join(here, "probe_readings.npy"),
-            "scope_path": os.path.join(repo_root, "Oscilloscope_Processing", "osc_data.mat"),
-            "label": "default",
-        },
-    ]
-
-    results = [process_pair(output_dir=here, **capture) for capture in captures]
-
-    results_path = os.path.join(here, "ber_results.csv")
-    with open(results_path, "w") as f:
-        f.write("label,ber,errors,n_bits\n")
-        for r in results:
-            f.write(f"{r['label']},{r['ber']},{r['errors']},{r['n_bits']}\n")
-
-    print(f"Saved results to {results_path}")
+def chance_ber(n_frames=3000, seed=0, id_agnostic=True):
+    """BER you would score by decoding pure noise (random bits, same scoring)."""
+    rng = np.random.default_rng(seed)
+    errors = bits = 0
+    for _ in range(n_frames):
+        _, err, n = closest_truth(rng.integers(0, 2, N_BITS), id_agnostic)
+        errors += err
+        bits += n
+    return errors / bits

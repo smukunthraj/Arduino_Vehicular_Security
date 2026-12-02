@@ -1,0 +1,10 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Raw RTL-SDR captures (8 MB each). The CSVs/PNGs next to them in each sweep folder stay tracked.
+*_probe.npy
