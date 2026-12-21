@@ -262,3 +262,14 @@ How to read it:
   with distance. So a pickup centred between the wires couples best. It is also possible that the coil's
   angle or path changed while setting the CAN-H spacers. Before writing the CAN-H distance result as
   final, decide whether to re-record it with a re-checked setup.
+
+Figures for this session are in `sessions/2026-12-21_1432/figures/` (PDF for the paper, PNG to preview):
+- `fig_ber_vs_distance`: CAN-H, 0-5 mm. Conditions with under 10% of frames detected (6 mm and beyond)
+  are left off the plot, since a BER there means nothing. State that cut-off in the caption.
+- `fig_snr_vs_distance`: edge SNR, 29 dB at 0 mm down to 12 dB (the no-signal floor) at 5 mm.
+- `fig_ber_vs_placement`: CAN-H, CAN-L and centered at 5 mm.
+- `fig_waveform_overlay`: scope logic, probe envelope and decoded bits for one frame from node 0x10. The frame
+  comes from the 0 mm capture, trial 1, not hand-picked. The code takes the median frame among those with
+  errors, so this one shows 4 errors at the start of the identifier. The scope trace is the
+  October `osc_data.mat` (a frame from node 0x10, which matches the generated frame 111/111). It records only
+  the bus logic, which does not depend on where the probe is, so it pairs with any distance.

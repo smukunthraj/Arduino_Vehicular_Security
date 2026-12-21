@@ -11,6 +11,7 @@ All figures: vector PDF, 3.5 in wide (one IEEE column), same fonts and colours.
     results/results_table.md / .tex    one row per condition
 """
 
+import glob
 import os
 
 import matplotlib
@@ -44,8 +45,12 @@ def _save(fig, path):
     plt.close(fig)
 
 
+MIN_DETECTION = 0.10   # conditions where fewer frames than this were detected are not plotted (BER is meaningless)
+
+
 def _conditions(rows, experiment):
-    return [r for r in rows if r["row_type"] == "condition" and experiment in r["experiments"].split("+")]
+    return [r for r in rows if r["row_type"] == "condition" and experiment in r["experiments"].split("+")
+            and r["detection_rate"] == r["detection_rate"] and r["detection_rate"] >= MIN_DETECTION]
 
 
 def _ber_series(ax, x, rows, kind, color, marker, ls, label, offset=0.0):
@@ -54,6 +59,8 @@ def _ber_series(ax, x, rows, kind, color, marker, ls, label, offset=0.0):
     ber = np.array([r[f"ber_{kind}"] for r in rows])
     lo = np.array([r[f"ber_{kind}_ci_low"] for r in rows])
     hi = np.array([r[f"ber_{kind}_ci_high"] for r in rows])
+    ok = np.isfinite(ber)
+    xs, ber, lo, hi, rows = xs[ok], ber[ok], lo[ok], hi[ok], [r for r, k in zip(rows, ok) if k]
     nz = ber > 0
     ax.errorbar(xs[nz], ber[nz], yerr=[ber[nz] - lo[nz], hi[nz] - ber[nz]], fmt=marker, ls="none", color=color,
                 capsize=2, elinewidth=0.8, label=label)
@@ -98,7 +105,7 @@ def fig_snr_vs_distance(path, rows):
     fig, ax = plt.subplots(figsize=(WIDTH, 2.0))
     ax.plot([r["distance_mm"] for r in rows], [r["snr_db"] for r in rows], "-o", color=STUFFED)
     ax.set_xlabel("Probe distance from insulation (mm)")
-    ax.set_ylabel("Envelope SNR (dB)")
+    ax.set_ylabel("Edge SNR (dB)")
     ax.set_xticks([r["distance_mm"] for r in rows])
     _save(fig, path)
 
@@ -122,8 +129,19 @@ def fig_ber_categories(path, rows, experiment, key, order, labels, xlabel, chanc
 
 
 def _baseline_capture(caps):
-    base = [c for c in caps if c["bit_rate"] == 500_000 and c["placement"] == "CAN-H" and c["distance_mm"] == 5]
-    return sorted(base, key=lambda c: c["trial"])[0] if base else (caps[0] if caps else None)
+    """Trial 1 of the closest 500 kbit/s CAN-H distance (trial 1, not the best trial, so it is not hand-picked)."""
+    base = [c for c in caps if c["bit_rate"] == 500_000 and c["placement"] == "CAN-H"]
+    return sorted(base, key=lambda c: (c["distance_mm"], c["trial"]))[0] if base else (caps[0] if caps else None)
+
+
+def _scope_file(session, cap):
+    """The scope trace records only the bus logic, so any capture of it at the same bit rate will do."""
+    exact = os.path.join(session, "scope", f"{cap['key']}.mat")
+    if os.path.exists(exact):
+        return exact
+    kbps = cap["bit_rate"] // 1000
+    same_rate = sorted(glob.glob(os.path.join(session, "scope", f"{kbps}k_*.mat")))
+    return same_rate[0] if same_rate else exact
 
 
 def fig_waveform_overlay(path, caps, session):
@@ -135,7 +153,7 @@ def fig_waveform_overlay(path, caps, session):
     # a frame with errors if there is one (so errors are visible), otherwise the first frame
     # Same node as the oscilloscope capture (so both panels show the same frame bits); among those, the
     # median frame with errors if there are any (so errors are visible), otherwise the first.
-    scope_path = os.path.join(session, "scope", f"{cap['key']}.mat")
+    scope_path = _scope_file(session, cap)
     has_scope = os.path.exists(scope_path)
     pool = cap["frames"]
     if has_scope:
