@@ -31,8 +31,8 @@ other side shows up upside down, and `--check-sdr` reports "PLACEMENT PROBLEM" w
 
 ```bash
 source .venv/bin/activate
-python Probe_Processing/run_experiment.py --check-sdr          # 2 s test: no dropped samples, frames seen
-python Probe_Processing/run_experiment.py                      # the guided session
+.venv/bin/python Probe_Processing/run_experiment.py --check-sdr          # 2 s test: no dropped samples, frames seen
+.venv/bin/python Probe_Processing/run_experiment.py                      # the guided session
 ```
 
 - **What it asks for:** before each condition it says where to put the probe (distance, which wire) and when
@@ -51,7 +51,7 @@ The session is 16 conditions and 80 captures, which takes roughly 1-1.5 hours in
 ## 3. Analyze
 
 ```bash
-python Probe_Processing/run_experiment.py --analyze Probe_Processing/sessions/<folder>
+.venv/bin/python Probe_Processing/run_experiment.py --analyze Probe_Processing/sessions/<folder>
 ```
 
 Writes into the session folder:
@@ -67,7 +67,7 @@ Writes into the session folder:
 ## Tests
 
 ```bash
-python Probe_Processing/tests/test_ber_analysis.py
+.venv/bin/python Probe_Processing/tests/test_ber_analysis.py
 ```
 
 ## Layout

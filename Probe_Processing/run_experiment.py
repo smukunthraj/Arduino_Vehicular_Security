@@ -27,6 +27,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -291,16 +292,35 @@ def run_session(session, redo=None):
 # Analysis
 # ---------------------------------------------------------------------------
 
+def legacy_meta(session, path):
+    """Metadata for a capture from an older sweep folder (raw/<d>mm_<trial>_probe.npy + run_info.json, no
+    per-capture sidecars), e.g. sweeps/2026-10-16_1111: 500 kbit/s, probe over CAN-H. Only what run_info.json
+    records is filled in; the firmware's send rate was not recorded, so no detection rate."""
+    m = re.match(r"(\d+)mm_(\d+)_probe\.npy$", os.path.basename(path))
+    info_path = os.path.join(session, "run_info.json")
+    if not m or not os.path.exists(info_path):
+        return None
+    with open(info_path) as f:
+        info = json.load(f)
+    c = dict(bit_rate=500_000, placement="CAN-H", distance_mm=int(m.group(1)), trial=int(m.group(2)))
+    return dict(condition=c, key=condition_key(500_000, "CAN-H", c["distance_mm"]),
+                sample_rate_hz=info["sample_rate_hz"], center_freq_hz=info["center_freq_hz"], gain_db=info.get("gain_db"), firmware=None,
+                streaming_ratio=None, legacy=True)
+
+
 def load_session(session):
     """Score every capture in the session. Returns a list of dicts (sidecar + scores; envelopes dropped)."""
     caps = []
     for path in sorted(glob.glob(os.path.join(session, "raw", "*_probe.npy"))):
         meta_path = path.replace("_probe.npy", ".json")
-        if not os.path.exists(meta_path):
-            print(f"  skipping {os.path.basename(path)}: no sidecar JSON")
-            continue
-        with open(meta_path) as f:
-            meta = json.load(f)
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+        else:
+            meta = legacy_meta(session, path)
+            if meta is None:
+                print(f"  skipping {os.path.basename(path)}: no sidecar JSON")
+                continue
         c = meta["condition"]
         iq = np.load(path)
         both = {}
@@ -313,7 +333,8 @@ def load_session(session):
         r.update(meta=meta, path=path, key=meta["key"], trial=c["trial"], bit_rate=c["bit_rate"],
                  placement=c["placement"], distance_mm=c["distance_mm"], experiments=experiments_of(c))
         fw = meta["firmware"]
-        r["frames_expected"] = len(fw["node_ids"]) * 1000 / fw["tx_period_ms"] * r["duration_s"]   # nominal send rate
+        r["frames_expected"] = (len(fw["node_ids"]) * 1000 / fw["tx_period_ms"] * r["duration_s"]   # nominal send rate
+                                if fw else float("nan"))
         caps.append(r)
     return choose_polarity(caps)
 
@@ -343,14 +364,15 @@ def metric_row(row_type, caps, **ident):
     errors_d, bits_d = sum(c["errors_destuffed"] for c in caps), sum(c["n_destuffed"] for c in caps)
     frames = sum(c["n_frames"] for c in caps)
     expected = sum(c["frames_expected"] for c in caps)
+    nan = float("nan")
     lo_s, hi_s = ba.clopper_pearson(errors_s, bits_s)
     lo_d, hi_d = ba.clopper_pearson(errors_d, bits_d)
     cap_bers = [c["ber_stuffed"] for c in caps if c["n_all"]]
     snrs = [c["snr_db"] for c in caps if c["snr_db"] == c["snr_db"]]
-    nan = float("nan")
     return dict(row_type=row_type, **ident, captures=len(caps),
                 sample_rate_hz=caps[0]["meta"]["sample_rate_hz"], seconds=round(sum(c["duration_s"] for c in caps), 3),
-                frames=frames, frames_expected=round(expected), detection_rate=frames / expected if expected else nan,
+                frames=frames, frames_expected=round(expected) if expected == expected else nan,
+                detection_rate=frames / expected if expected == expected and expected else nan,
                 bits_stuffed=bits_s, errors_stuffed=errors_s, ber_stuffed=errors_s / bits_s if bits_s else nan,
                 ber_stuffed_ci_low=lo_s, ber_stuffed_ci_high=hi_s,
                 bits_destuffed=bits_d, errors_destuffed=errors_d, ber_destuffed=errors_d / bits_d if bits_d else nan,
@@ -399,20 +421,22 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def analyze(session):
+def analyze(session, out=None):
+    """Score a session and write results/ and figures/ into ``out`` (default: the session folder)."""
+    out = out or session
     print(f"Scoring {session}")
     caps = load_session(session)
     if not caps:
         sys.exit("No captures with sidecars found.")
-    os.makedirs(os.path.join(session, "results"), exist_ok=True)
+    os.makedirs(os.path.join(out, "results"), exist_ok=True)
     rows = tidy_rows(caps)
-    write_csv(os.path.join(session, "results", "results.csv"), rows)
+    write_csv(os.path.join(out, "results", "results.csv"), rows)
     scope = scope_checks(session)
     if scope:
-        write_csv(os.path.join(session, "results", "scope_validation.csv"), scope)
+        write_csv(os.path.join(out, "results", "scope_validation.csv"), scope)
 
     import figures
-    figures.build(session, caps, rows, scope)
+    figures.build(session, caps, rows, scope, out=out)
 
     print("\n  condition                  frames  detect   BER stuffed (95% CI)              BER destuffed   FER     SNR dB")
     for r in rows:
@@ -421,7 +445,7 @@ def analyze(session):
         print(f"  {r['condition']:<25} {r['frames']:7d}  {r['detection_rate']:5.2f}   {r['ber_stuffed']:.2e} "
               f"({r['ber_stuffed_ci_low']:.1e} - {r['ber_stuffed_ci_high']:.1e})   {r['ber_destuffed']:.2e}      "
               f"{r['fer']:.3f}   {r['snr_db']:5.1f}")
-    print(f"\nResults in {os.path.join(session, 'results')}, figures in {os.path.join(session, 'figures')}")
+    print(f"\nResults in {os.path.join(out, 'results')}, figures in {os.path.join(out, 'figures')}")
 
 
 def check_sdr(bit_rate):
@@ -461,6 +485,7 @@ def main():
     parser.add_argument("--session", help="session folder to continue (default: a new one)")
     parser.add_argument("--redo", metavar="CAPTURE", help="record one capture again, e.g. 500k_CAN-H_5mm_t3")
     parser.add_argument("--analyze", metavar="DIR", help="only analyze a session folder")
+    parser.add_argument("--out", metavar="DIR", help="with --analyze: write results/ and figures/ here instead")
     parser.add_argument("--plan", action="store_true", help="print the steps and exit")
     parser.add_argument("--check-sdr", metavar="KBPS", type=int, nargs="?", const=500,
                         help="2 s test capture at the sample rate for this bit rate (default 500); nothing is saved")
@@ -471,7 +496,7 @@ def main():
             print(f"{s['key']:<22} {TRIALS} x {CAPTURE_S:g} s  {'+'.join(s['experiments']):<26} {'+ scope' if s['scope'] else ''}")
         return
     if args.analyze:
-        analyze(args.analyze)
+        analyze(args.analyze, args.out)
         return
     if args.check_sdr:
         check_sdr(args.check_sdr * 1000)

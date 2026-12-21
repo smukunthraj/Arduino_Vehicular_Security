@@ -50,7 +50,7 @@ MIN_DETECTION = 0.10   # conditions where fewer frames than this were detected a
 
 def _conditions(rows, experiment):
     return [r for r in rows if r["row_type"] == "condition" and experiment in r["experiments"].split("+")
-            and r["detection_rate"] == r["detection_rate"] and r["detection_rate"] >= MIN_DETECTION]
+            and not r["detection_rate"] < MIN_DETECTION]          # nan (send rate unknown) is kept
 
 
 def _ber_series(ax, x, rows, kind, color, marker, ls, label, offset=0.0):
@@ -247,8 +247,9 @@ def write_table(results_dir, rows):
         f.write("\n".join(tex) + "\n")
 
 
-def build(session, caps, rows, scope):
-    fig_dir, results_dir = os.path.join(session, "figures"), os.path.join(session, "results")
+def build(session, caps, rows, scope, out=None):
+    out = out or session
+    fig_dir, results_dir = os.path.join(out, "figures"), os.path.join(out, "results")
     os.makedirs(fig_dir, exist_ok=True)
     chance = ba.chance_ber(id_agnostic=False)
     fig_ber_vs_distance(os.path.join(fig_dir, "fig_ber_vs_distance"), rows, chance)

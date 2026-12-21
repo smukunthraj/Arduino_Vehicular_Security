@@ -3,11 +3,17 @@
 Hand this file to the writing chats. It describes exactly what the code does, every choice that the
 Methodology section should state, and what changed from earlier versions of the analysis.
 
-**Status (2026-12-21):** the pipeline is finished and tested. The new measurement session has **not** been
-recorded yet, so the only measured numbers in this file are the October 2026 sweep, re-scored with the
-new method (section 9). All Results-section numbers must come from
-`Probe_Processing/sessions/<session>/results/` once the new session is analyzed. Nothing here is simulated
-data; the synthetic signal in `tests/` is used only to test the code.
+**Status (2026-12-21): data collection is done.** The paper uses two measured sessions, both scored by
+the same final decoder:
+
+| Paper result | Data | Where (under `Probe_Processing/`) |
+|---|---|---|
+| BER and SNR vs distance | October 2026 sweep (section 9) | `sweeps/2026-10-16_1111/final_analysis/` |
+| Placement (CAN-H / CAN-L / centered), 0 mm and 2 mm repeatability, waveform figure | December 2026 session (section 11) | `sessions/2026-12-21_1432/` |
+| Bit-rate sweep | not recorded (dropped for time) | |
+
+The December CAN-H distance points beyond 2 mm are **not** used for the distance curve; why is in
+section 11. Nothing here is simulated data; the synthetic signal in `tests/` is used only to test the code.
 
 ---
 
@@ -140,9 +146,10 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 
 - The 500k / CAN-H / 5 mm condition is the shared baseline and is recorded once for all three sweeps.
   Total: 16 conditions, 80 captures.
-- **Plan as of 2026-12-21:** record the distance and placement sweeps first (13 conditions at 500k,
-  65 captures). The bit-rate sweep is optional and may be added later. No new oscilloscope captures; the
-  existing `osc_data.mat` is the reference check, and the bit sequence is identical at every bit rate.
+- **What was actually recorded:** the December session has the 13 conditions at 500k (65 captures).
+  The bit-rate sweep was not recorded. No new oscilloscope captures were taken; the existing
+  `osc_data.mat` is the reference check. The distance curve in the paper comes from the October sweep
+  (9 distances, 3 captures each), not from the December CAN-H distances (section 11 says why).
 - Distance is measured from the wire insulation (0 = touching).
 - Payload sweep: dropped; see the limitations section.
 
@@ -202,37 +209,58 @@ sweep.
   a feature: polarity reveals which side a frame came from, a first step toward locating the sender.
   It is not evaluated here.)
 
-## 9. October 2026 sweep, re-scored with the new method (measured, preliminary)
+## 9. October 2026 sweep: the distance result used in the paper (measured)
 
-This uses the old firmware (about 150 frames/s), 3 captures of 0.52 s per distance, 500k, CAN-H, gain 20.7 dB.
-Distances in that sweep: 0, 3, 6, 9, 10, 11, 12, 15, 18 mm. It is superseded by the new session; use it
-only if the new session can't be recorded.
+Folder: `Probe_Processing/sweeps/2026-10-16_1111` (raw captures), re-scored with the final decoder into
+`final_analysis/`. Command:
+`.venv/bin/python Probe_Processing/run_experiment.py --analyze Probe_Processing/sweeps/2026-10-16_1111 --out Probe_Processing/sweeps/2026-10-16_1111/final_analysis`
 
-| Distance (mm) | Frames | Bits | BER stuffed [95% CI] | BER destuffed | BER ID-agnostic | FER | SNR (dB) |
-|---|---|---|---|---|---|---|---|
-| 0 | 153 | 16,830 | 0 [0, 2.2e-04] | 0 | 0.0000 | 0.000 | 15.1 |
-| 3 | 153 | 16,830 | 2.97e-04 [9.7e-05, 6.9e-04] | 3.30e-04 | 0.0000 | 0.013 | 10.7 |
-| 6 | 155 | 17,050 | 1.11e-02 [9.6e-03, 1.3e-02] | 1.24e-02 | 0.0040 | 0.387 | 7.5 |
-| 9 | 153 | 16,836 | 6.71e-02 [6.3e-02, 7.1e-02] | 6.69e-02 | 0.0555 | 0.908 | 1.3 |
-| 10 | 155 | 17,053 | 7.42e-02 [7.0e-02, 7.8e-02] | 7.27e-02 | 0.0637 | 0.910 | 2.0 |
-| 11 | 153 | 16,831 | 1.01e-01 [9.7e-02, 1.1e-01] | 9.62e-02 | 0.0936 | 0.961 | 1.4 |
-| 12 | 155 | 17,053 | 1.51e-01 [1.5e-01, 1.6e-01] | 1.42e-01 | 0.1376 | 1.000 | -0.7 |
-| 15 | 152 | 16,739 | 3.07e-01 [3.0e-01, 3.1e-01] | 2.82e-01 | 0.2947 | 1.000 | -8.8 |
-| 18 | 130 | 14,327 | 4.05e-01 [4.0e-01, 4.1e-01] | 3.90e-01 | 0.4239 | 1.000 | -11.4 |
+Setup as recorded in `run_info.json`: 500 kbit/s, probe over CAN-H, 2.0 MS/s, 125 MHz, gain 20.7 dB (the
+script default; the gain was not logged at the time), 3 back-to-back captures of 1,048,576 samples
+(0.524 s) per distance. The decoder found about 97 frames/s. That sweep used an earlier version of the
+firmware, whose send period was not recorded, so no detection rate can be given for it. Polarity: normal
+for all captures (chosen per placement as in section 3; 444 valid-CRC frames normal against 0 inverted).
 
-At 3-6 mm, whole-frame BER is clearly above the ID-agnostic BER (6 mm: 0.011 against 0.004). The extra
-errors fall in the ID and CRC fields, which the old headline didn't count.
+| Distance (mm) | Frames | BER stuffed [95% CI] | BER destuffed | FER | Edge SNR (dB) |
+|---|---|---|---|---|---|
+| 0 | 153 | 0 [0, 2.2e-04] | 0 | 0.000 | 30.5 |
+| 3 | 153 | 2.97e-04 [9.6e-05, 6.9e-04] | 3.30e-04 | 0.013 | 25.5 |
+| 6 | 155 | 1.11e-02 [9.6e-03, 1.3e-02] | 1.24e-02 | 0.387 | 20.8 |
+| 9 | 153 | 6.71e-02 [6.3e-02, 7.1e-02] | 6.69e-02 | 0.908 | 17.5 |
+| 10 | 155 | 7.42e-02 [7.0e-02, 7.8e-02] | 7.27e-02 | 0.910 | 16.5 |
+| 11 | 153 | 1.01e-01 [9.7e-02, 1.1e-01] | 9.62e-02 | 0.961 | 15.7 |
+| 12 | 155 | 1.51e-01 [1.5e-01, 1.6e-01] | 1.42e-01 | 1.000 | 15.1 |
+| 15 | 152 | 3.07e-01 [3.0e-01, 3.1e-01] | 2.82e-01 | 1.000 | 13.7 |
+| 18 | 130 | 4.05e-01 [4.0e-01, 4.1e-01] | 3.90e-01 | 1.000 | 12.8 |
 
-## 10. Where the final numbers and figures will be
+How to read it:
+- Error-free at contact; about 3 errors in 10,000 bits at 3 mm; 1 in 100 at 6 mm. Beyond about 9 mm nearly
+  every frame has an error, and by 18 mm the output is close to chance (0.47).
+- Edge SNR falls smoothly from 30.5 dB to 12.8 dB, which is the no-signal floor (section 4).
+- The 0 mm SNR matches the December session's 0 mm (29.4 dB), so the receive chain performed the same in
+  both sessions; the difference between them is in the CAN-H probe geometry (section 11).
+- Earlier whole-frame vs ID-agnostic comparison: at 6 mm the old ID-agnostic BER was 0.004 against 0.011
+  whole-frame. The extra errors fall in the ID and CRC fields, which the old headline didn't count.
+- Limits to state: 3 captures (about 0.5 s each) per distance, so about 17,000 bits per point and the
+  95% CI floor at 0 errors is 2.2e-4; the captures were back to back, so they don't measure placement
+  repeatability. The December session gives the repeatability picture at 0 mm (section 11).
 
-After `python Probe_Processing/run_experiment.py --analyze Probe_Processing/sessions/<session>`:
+Figures: `final_analysis/figures/fig_ber_vs_distance` and `fig_snr_vs_distance` (PDF for the paper).
+Ignore the `fig_waveform_overlay` in that folder; the paper's overlay comes from the December session.
 
-- `results/results.csv`: one row per capture and one per condition (`row_type`), with every metric above.
-- `results/results_table.md` / `.tex`: one row per condition, ready to paste.
-- `results/scope_validation.csv`: generated frame vs oscilloscope, per bit rate.
-- Figures (vector PDF, 3.5 in wide): `figures/fig_ber_vs_distance`, `fig_snr_vs_distance`,
-  `fig_ber_vs_bitrate`, `fig_ber_vs_placement`, `fig_waveform_overlay` (source frame named in
-  `fig_waveform_overlay_source.txt`), `fig_raw_spectrum`.
+## 10. Where the final numbers and figures are
+
+Under `Probe_Processing/`:
+
+- Distance (October): `sweeps/2026-10-16_1111/final_analysis/results/results_table.md` / `.tex` /
+  `results.csv`, and `final_analysis/figures/fig_ber_vs_distance.pdf`, `fig_snr_vs_distance.pdf`.
+- Placement, 0 mm repeatability, overlay (December): `sessions/2026-12-21_1432/results/` and
+  `sessions/2026-12-21_1432/figures/fig_ber_vs_placement.pdf`, `fig_waveform_overlay.pdf` (source frame in
+  `fig_waveform_overlay_source.txt`), `fig_raw_spectrum.pdf`.
+- `results.csv` has one row per capture and one per condition (`row_type`) with every metric in section 4.
+- `scope_validation.csv` (December folder): generated frame vs oscilloscope, 111/111 bits.
+- Do not use the older files directly in `sweeps/2026-10-16_1111/results/` and `figures/`; they come from
+  the superseded scripts.
 
 ## 11. Session 2026-12-21 (500 kbit/s, distance + placement), measured
 
@@ -260,13 +288,18 @@ How to read it:
 - **Centered (21 dB) and CAN-L (17 dB) at 5 mm beat CAN-H at 5 mm (12 dB).** Physically, CAN-H and CAN-L
   carry opposite currents. Between the wires their fields add; outside the pair they cancel more and more
   with distance. So a pickup centred between the wires couples best. It is also possible that the coil's
-  angle or path changed while setting the CAN-H spacers. Before writing the CAN-H distance result as
-  final, decide whether to re-record it with a re-checked setup.
+  angle or path changed while setting the CAN-H spacers.
+- **Decision (2026-12-21): the paper's distance curve uses the October sweep (section 9).** The December
+  CAN-H distances beyond 2 mm are not used. Both sessions show the same SNR at 0 mm, but December's CAN-H
+  signal fell off far faster, which points to the probe geometry in that run rather than the receiver.
+  If the paper mentions it, state this as a limitation: the range depends strongly on how the coil sits
+  relative to the wire pair. Don't present the two sessions as one dataset.
+- From December the paper uses the placement comparison at 5 mm, the 0 mm repeatability (five 4 s
+  trials with BER from 2e-4 to 2e-2, pooled 4.8e-3), and the waveform overlay.
 
 Figures for this session are in `sessions/2026-12-21_1432/figures/` (PDF for the paper, PNG to preview):
-- `fig_ber_vs_distance`: CAN-H, 0-5 mm. Conditions with under 10% of frames detected (6 mm and beyond)
-  are left off the plot, since a BER there means nothing. State that cut-off in the caption.
-- `fig_snr_vs_distance`: edge SNR, 29 dB at 0 mm down to 12 dB (the no-signal floor) at 5 mm.
+- `fig_ber_vs_distance`, `fig_snr_vs_distance`: December CAN-H distances. **Not for the paper** (see the
+  decision above); they are kept as a record.
 - `fig_ber_vs_placement`: CAN-H, CAN-L and centered at 5 mm.
 - `fig_waveform_overlay`: scope logic, probe envelope and decoded bits for one frame from node 0x10. The frame
   comes from the 0 mm capture, trial 1, not hand-picked. The code takes the median frame among those with
