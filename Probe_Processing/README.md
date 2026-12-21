@@ -23,6 +23,10 @@ Use `firmware/CanTx/CanTx.ino` on three Uno R4 Minima boards. Change only the se
 - The capture script tells you when to reflash all three boards for a new bit rate (1000k, then 250k, then
   125k).
 
+**Where the probe goes along the bus:** all three transmitting boards must be on the same side of the
+probe, for example on the CAN-H wire between the last board and a terminating resistor. A board on the
+other side shows up upside down, and `--check-sdr` reports "PLACEMENT PROBLEM" with the board's ID.
+
 ## 2. Run the session
 
 ```bash

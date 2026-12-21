@@ -43,6 +43,7 @@ SAMPLES_PER_BIT = PROBE_FS * BIT_PERIOD
 # What the transmit nodes send (see firmware/CanTx): same payload, IDs 0x10/0x11/0x12
 PAYLOAD = (0xCA, 0xFE, 0, 0, 0, 0, 0, 0)
 NODE_IDS = (0x10, 0x11, 0x12)
+PROBE_TAU = 2e-6  # pickup time constant L/R = 0.1 mH / 50 ohm
 TAIL_BITS = 12   # after the CRC delimiter: ACK slot, ACK delimiter, 7-bit EOF, 3-bit intermission
 
 
@@ -131,7 +132,12 @@ def detect_frames(envelope, sample_rate=PROBE_FS, bit_rate=BIT_RATE, min_frame_b
 # Step 3: edge decoding
 # ---------------------------------------------------------------------------
 
-def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0):
+def edge_slope(envelope):
+    """Smoothed first difference of the envelope (kernel [0.25, 0.5, 0.25])."""
+    return np.convolve(np.diff(envelope, prepend=envelope[0]), [0.25, 0.5, 0.25], "same")
+
+
+def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0, decay_window=0, decay_ratio=0.5):
     """Locate the spikes (rising CAN edges) and dips (falling edges) in the envelope.
 
     Works on the smoothed first difference. Per polarity, the detection threshold is ``frac``
@@ -139,7 +145,7 @@ def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0):
     ``floor_k`` x the idle noise (robust MAD estimate). ``min_gap`` and ``refractory`` are in samples.
     Returns (sample_indices, polarity) with polarity 1 = rising.
     """
-    d = np.convolve(np.diff(envelope, prepend=envelope[0]), [0.25, 0.5, 0.25], "same")
+    d = edge_slope(envelope)
     noise = 1.4826 * np.median(np.abs(d - np.median(d)))
     idx, pol = [], []
     for sign, polarity in ((1, 1), (-1, 0)):
@@ -158,13 +164,18 @@ def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0):
         # (and the filter's rebound) can look like an edge of the opposite polarity right after the
         # real one. Drop an edge that follows an opposite-polarity edge by less than ``refractory``
         # samples (no real CAN edge pair is closer than one bit).
+        # Beyond that, up to ``decay_window`` samples (about 2 tau) after an edge, an opposite-polarity edge
+        # must be at least ``decay_ratio`` times as steep as that edge; weaker ones are the decay.
+        height = np.abs(d[idx])
         keep = np.ones(len(idx), dtype=bool)
-        last_i, last_p = idx[0], pol[0]
+        last_i, last_p, last_h = idx[0], pol[0], height[0]
         for k in range(1, len(idx)):
-            if pol[k] != last_p and idx[k] - last_i < refractory:
-                keep[k] = False
-                continue
-            last_i, last_p = idx[k], pol[k]
+            if pol[k] != last_p:
+                gap = idx[k] - last_i
+                if gap < refractory or (gap < decay_window and height[k] < decay_ratio * last_h):
+                    keep[k] = False
+                    continue
+            last_i, last_p, last_h = idx[k], pol[k], height[k]
         idx, pol = idx[keep], pol[keep]
     return idx, pol
 
@@ -193,19 +204,40 @@ def majority_bits(stream, start, samples_per_bit, n_bits):
     return bits
 
 
-def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
+def pick_sof(sel, height, weak_ratio=0.5):
+    """Index of the start-of-frame among the edges ``sel`` found at the start of a frame (any polarity):
+    the first one, unless it is less than ``weak_ratio`` times as steep as the edge after it -- then it is
+    noise just before the frame and the next edge is the SOF."""
+    k = sel[0]
+    if len(sel) > 1 and height[k] < weak_ratio * height[sel[1]]:
+        k = sel[1]
+    return k
+
+
+def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE, auto_polarity=False,
+                  decay_tau_mult=2.0, decay_ratio=0.5):
     """Decode every frame in a capture into ``n_bits`` bits.
 
     Returns (frames, envelope, state, bursts) where each frame is a dict with its burst's sample range,
-    its start-of-frame sample ``sof`` and the decoded ``bits``. A burst can hold several frames sent back
-    to back; after each frame the search for the next start-of-frame resumes past the frame's ACK, EOF
-    and intermission.
+    its start-of-frame sample ``sof``, the decoded ``bits`` and ``inverted``. A burst can hold several
+    frames sent back to back; after each frame the search for the next start-of-frame resumes past the
+    frame's ACK, EOF and intermission.
+
+    Polarity: a transmitter's current flows from it toward both terminations, so the current past the
+    probe -- and the sign of every spike -- depends on which side of the probe the transmitting node is.
+    The measurements place the probe so that every transmitter is on the same side (all frames start with
+    a dip). auto_polarity=True instead takes each frame's first edge as its SOF whatever its sign and
+    inverts frames that start with a spike (pick_sof); it works at close range but noise edges fool it at
+    low SNR, so it is a diagnostic (run_experiment.py --check-sdr), not part of the scoring.
     """
     spb = sample_rate / bit_rate
     envelope = demodulate_envelope(samples, sample_rate)
-    idx, pol = edge_events(envelope, min_gap=edge_min_gap(spb), refractory=0.75 * spb)
+    idx, pol = edge_events(envelope, min_gap=edge_min_gap(spb), refractory=0.75 * spb,
+                           decay_window=decay_tau_mult * PROBE_TAU * sample_rate, decay_ratio=decay_ratio)
     state = edge_state(len(envelope), idx, pol)
-    falls_all = idx[pol == 0]
+    height = np.abs(edge_slope(envelope)[idx])
+    starts_all = idx if auto_polarity else idx[pol == 0]
+    start_pol = pol if auto_polarity else pol[pol == 0]
     margin = 5 * spb                       # 20 samples at 500 kbit/s and 2 MS/s
     # Start-of-frame to where the search for the next one may begin: past this frame's ACK slot (its last
     # falling edge, at most n_bits after SOF) and 3 bits before the earliest next SOF (a frame one bit
@@ -219,16 +251,21 @@ def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bi
         search = start - margin
         first = True
         while True:
-            falls = falls_all[(falls_all >= search) & (falls_all <= end + margin)]
-            if len(falls) == 0:
+            sel = np.flatnonzero((starts_all >= search) & (starts_all <= end + margin))
+            if len(sel) == 0:
                 break
-            sof = int(falls[0])
+            k = sel[0]
+            if auto_polarity:
+                k = pick_sof(sel, height)
+            sof = int(starts_all[k])
+            inverted = bool(start_pol[k] == 1)
             # a following frame needs room to be a frame (its burst extends well past its SOF)
             if not first and sof > end - 40 * spb:
                 break
             if sof + need >= len(state):
                 break
-            frames.append(dict(start=start, end=end, sof=sof, bits=majority_bits(state, sof, spb, n_bits)))
+            bits = majority_bits(state, sof, spb, n_bits)
+            frames.append(dict(start=start, end=end, sof=sof, inverted=inverted, bits=1 - bits if inverted else bits))
             first = False
             search = sof + span
     return frames, envelope, state, bursts
@@ -435,9 +472,10 @@ def score_frame(bits):
     return f
 
 
-def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
+def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE, auto_polarity=False):
     """Decode every frame in a capture and score it (see the module docstring for the metrics)."""
-    frames, envelope, state, bursts = decode_frames(samples, N_BITS, threshold_ratio, sample_rate, bit_rate)
+    frames, envelope, state, bursts = decode_frames(samples, N_BITS, threshold_ratio, sample_rate, bit_rate,
+                                                    auto_polarity)
     for f in frames:
         f.update(score_frame(f["bits"]))
     total = lambda key: sum(f[key] for f in frames)
@@ -445,6 +483,7 @@ def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=B
     snr_db, _, _ = estimate_snr_db(envelope, bursts, sample_rate, bit_rate)
     out = dict(frames=frames, envelope=envelope, state=state, bursts=bursts, n_frames=len(frames),
                n_ok=total("ok"), n_perfect=total("perfect"), n_frame_errors=total("frame_error"),
+               n_inverted=total("inverted"),
                snr_db=snr_db, duration_s=len(samples) / sample_rate, sample_rate=sample_rate, bit_rate=bit_rate)
     for key, n_key in (("errors", "n_bits"), ("errors_full", "n_bits_full"), ("errors_all", "n_all"),
                        ("errors_destuffed", "n_destuffed")):

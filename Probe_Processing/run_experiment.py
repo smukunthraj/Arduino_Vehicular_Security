@@ -103,19 +103,46 @@ def capture_path(session, key, trial):
 # ---------------------------------------------------------------------------
 
 class Sdr:
+    """Opens the dongle only for the length of one capture, so a USB drop-out while you are positioning the
+    probe can't break the session. If the USB link fails during a capture it reconnects and tries again."""
+    RETRIES = 3
+
     def __init__(self):
-        from rtlsdr import RtlSdr
-        self.dev = RtlSdr()
-        self.dev.center_freq = CENTER_FREQ
-        self.dev.gain = GAIN_DB
-        self.rate = None
+        self.rate = SAMPLE_RATE[BASE_RATE]
+        self.dev = None
 
     def set_rate(self, rate):
-        if self.rate != rate:
-            self.dev.sample_rate = rate
-            self.rate = rate
+        self.rate = rate
+
+    def _open(self):
+        from rtlsdr import RtlSdr
+        self.dev = RtlSdr()
+        self.dev.sample_rate = self.rate
+        self.dev.center_freq = CENTER_FREQ
+        self.dev.gain = GAIN_DB
+
+    def close(self):
+        if self.dev is not None:
+            try:
+                self.dev.close()
+            except Exception:
+                pass
+            self.dev = None
 
     def record(self, seconds):
+        for attempt in range(1, self.RETRIES + 1):
+            try:
+                self._open()
+                return self._record(seconds)
+            except Exception as err:          # LibUSBError / IOError when the dongle drops off USB
+                print(f"  SDR USB error ({err}); reconnecting, attempt {attempt} of {self.RETRIES}...")
+                time.sleep(3)
+            finally:
+                self.close()
+        sys.exit("The RTL-SDR keeps dropping off USB. Plug it straight into the Mac (not through a hub), "
+                 "then continue with --session.")
+
+    def _record(self, seconds):
         """Continuous streaming read (librtlsdr async, 15 USB buffers in flight) so long records have no
         gaps between chunks. Returns (iq complex64, info). ``wall_s`` vs ``samples / rate`` shows whether
         the host kept up: a ratio well above 1 means samples were dropped."""
@@ -384,6 +411,23 @@ def check_sdr(bit_rate):
     print(f"sample rate {info['sample_rate_hz']:.0f} S/s, gain {info['gain_db']} dB, {info['samples']:,} samples in "
           f"{info['wall_s']} s, streaming ratio {info['streaming_ratio']} ({'OK, no dropped samples' if ok else 'samples DROPPED'})")
     print(f"{r['n_frames']} frames (~{N_TX_NODES * 1000 / TX_PERIOD_MS * 2:.0f} sent), BER {r['ber_stuffed']:.4f}, SNR {r['snr_db']:.1f} dB")
+    # Placement check: decode again letting each frame pick its own polarity, and see whose frames flip.
+    a = ba.score_capture(iq, sample_rate=info["sample_rate_hz"], bit_rate=bit_rate, auto_polarity=True)
+    flipped = {}
+    for f in a["frames"]:
+        p = ba.parse_frame(f["bits"])
+        if p and p["crc_ok"] and p["id"] in ba.NODE_IDS:
+            flipped.setdefault(p["id"], []).append(f["inverted"])
+    for node in ba.NODE_IDS:
+        v = flipped.get(node, [])
+        print(f"  node 0x{node:02X}: {len(v)} frames decoded cleanly" + (f", {100 * np.mean(v):.0f}% of them upside down" if v else ""))
+    bad = [n for n in ba.NODE_IDS if flipped.get(n) and np.mean(flipped[n]) > 0.5]
+    if bad and len(bad) < len(ba.NODE_IDS):
+        print("  PLACEMENT PROBLEM: board(s) " + ", ".join(f"0x{n:02X}" for n in bad) + " are on the other side of the probe "
+              "(their current passes the probe in the opposite direction). Move the probe along the bus so that all "
+              "three transmitting boards are on the same side of it, e.g. between the last board and the terminating resistor.")
+    elif flipped:
+        print("  Placement OK: all boards' frames have the same polarity.")
 
 
 def main():

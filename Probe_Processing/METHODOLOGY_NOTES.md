@@ -37,6 +37,13 @@ data; the synthetic signal in `tests/` is used only to test the code.
   (2.4 samples per bit). The real rate is read back from the dongle and stored with every capture
   (2.0 MS/s requested gives 2,000,000.05 S/s).
 - Gain: fixed at 20.7 dB for the whole session (read back and stored).
+- **Probe position along the bus:** the probe sits on a stretch of bus where all three transmitting boards
+  are on the same side of it (e.g. between the last board and a terminating resistor). Reason: a
+  transmitter's current flows from it toward both terminations, so the direction of the current past the
+  probe, and therefore the sign of every spike, depends on which side of the probe the transmitter is.
+  Measured on 2026-12-21: with node 0x10 on the far side, 100% of its cleanly decoded frames came out
+  inverted, against 0% for 0x11 and 0x12, and its spikes were about 1.5x larger. `--check-sdr` reports
+  this per node before a session.
 - Each capture is 4 s (about 1,700 frames, about 190,000 bits), recorded with continuous asynchronous USB
   streaming, after discarding the first 0.25 s. 5 captures (trials) per condition, taken back to back
   without moving the probe.
@@ -57,6 +64,9 @@ data; the synthetic signal in `tests/` is used only to test the code.
    - **Spacing:** peaks of the same polarity must be at least 3/4 bit apart.
    - **Refractory window (new):** an edge arriving less than 3/4 bit after an edge of the opposite polarity
      is dropped.
+   - **Decay rejection (new):** within 2 tau (4 us) after an edge, an opposite-polarity edge counts only if
+     its slope is at least half that edge's slope. A spike decays back with tau = 2 us, and that decay can
+     look like a weaker opposite edge 1-2 bits later at 500k.
 4. **Bit state:** between edges, the bit equals the polarity of the most recent edge.
 5. **Frame decoding:** the first falling edge in a burst is the start of frame (SOF) and anchors that
    frame's bit grid. Each bit is a majority vote over the samples in its bit window (ties go to the
@@ -120,6 +130,9 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 
 - The 500k / CAN-H / 5 mm condition is the shared baseline and is recorded once for all three sweeps.
   Total: 16 conditions, 80 captures.
+- **Plan as of 2026-12-21:** record the distance and placement sweeps first (13 conditions at 500k,
+  65 captures). The bit-rate sweep is optional and may be added later. No new oscilloscope captures; the
+  existing `osc_data.mat` is the reference check, and the bit sequence is identical at every bit rate.
 - Distance is measured from the wire insulation (0 = touching).
 - Payload sweep: dropped; see the limitations section.
 
@@ -128,9 +141,11 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 1. **Headline BER now covers the whole frame** (ID and CRC included), scored against the best-matching node.
    Before: ID and CRC were masked ("ID-agnostic").
 2. **Stuffed and destuffed BER** are both reported (section 4). Before: stuffed only, without saying so.
-3. **Refractory window** of 3/4 bit added to edge detection. It is needed at 125k and 250k, where each bit
-   lasts 4 or 2 time constants and the decay after a spike looks like an opposite edge. At 500k it changes
-   the October results only slightly (section 9).
+3. **Refractory window** of 3/4 bit and **decay rejection** (within 2 tau, opposite edges must be at least
+   half as steep) added to edge detection. Both remove the spike's decay being read as an opposite edge.
+   The refractory window is essential at 125k and 250k (each bit lasts 4 or 2 time constants). The decay
+   rule fixes strong spikes at 500k: it took the 2026-12-21 test capture from BER 0.014 to 0.0014, and it
+   lowers the October BER at 3-9 mm (6 mm: 0.018 to 0.011, section 9).
 4. **Back-to-back frames** are now split and decoded. Before, a burst holding two frames was decoded as one
    frame or dropped.
 5. **Timing parameters are defined in bits**, so they scale with bit rate. At 500k / 2 MS/s they equal the
@@ -138,7 +153,10 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
    3-sample minimum edge spacing became 3/4 bit.
 6. **Statistics:** exact Clopper-Pearson intervals on pooled bits. Before: bootstrap over frames.
 7. **Larger dataset:** about 950,000 bits per condition, against about 12,500 (ID-agnostic) in October.
-8. **Sample rate read from the device and stored per capture.** Correction: all captures, old and new, are
+8. **Probe position along the bus specified** (section 2): all transmitters on one side of the probe.
+   A per-frame polarity detector was tried; it works at close range but noise fools it beyond about
+   8 mm, so it is used only as the placement check.
+9. **Sample rate read from the device and stored per capture.** Correction: all captures, old and new, are
    2.0 MS/s. An old code comment said 2.048 MS/s, but the code always requested 2.0 MS/s. Scoring the
    October 0 mm capture as 2.048 MS/s gives BER 0.37 instead of 0.0000, which confirms the true rate is 2.0.
    No rate correction belongs in the paper.
@@ -165,6 +183,10 @@ sweep.
 - **The SNR estimate is variance-based on the envelope.** In the October data it falls below 0 dB from
   12 mm, while BER is still 0.15. Treat it as a relative trend versus distance, not an absolute link SNR.
 - **1000k has only 2.4 samples per bit,** which limits performance at that rate.
+- **Probe position along the bus matters:** spike polarity depends on which side of the probe the
+  transmitter is. All measurements use a position with every transmitter on one side. (This could also be
+  a feature: polarity reveals which side a frame came from, a first step toward locating the sender.
+  It is not evaluated here.)
 
 ## 9. October 2026 sweep, re-scored with the new method (measured, preliminary)
 
@@ -175,17 +197,17 @@ only if the new session can't be recorded.
 | Distance (mm) | Frames | Bits | BER stuffed [95% CI] | BER destuffed | BER ID-agnostic | FER | SNR (dB) |
 |---|---|---|---|---|---|---|---|
 | 0 | 153 | 16,830 | 0 [0, 2.2e-04] | 0 | 0.0000 | 0.000 | 15.1 |
-| 3 | 153 | 16,830 | 4.75e-04 [2.1e-04, 9.4e-04] | 5.28e-04 | 0.0000 | 0.026 | 10.7 |
-| 6 | 155 | 17,050 | 1.79e-02 [1.6e-02, 2.0e-02] | 1.99e-02 | 0.0085 | 0.561 | 7.5 |
-| 9 | 153 | 16,836 | 7.32e-02 [6.9e-02, 7.7e-02] | 7.39e-02 | 0.0613 | 0.928 | 1.3 |
-| 10 | 155 | 17,053 | 7.64e-02 [7.2e-02, 8.0e-02] | 7.51e-02 | 0.0655 | 0.923 | 2.0 |
-| 11 | 153 | 16,831 | 1.01e-01 [9.7e-02, 1.1e-01] | 9.63e-02 | 0.0932 | 0.967 | 1.4 |
-| 12 | 155 | 17,053 | 1.52e-01 [1.5e-01, 1.6e-01] | 1.42e-01 | 0.1379 | 1.000 | -0.7 |
+| 3 | 153 | 16,830 | 2.97e-04 [9.7e-05, 6.9e-04] | 3.30e-04 | 0.0000 | 0.013 | 10.7 |
+| 6 | 155 | 17,050 | 1.11e-02 [9.6e-03, 1.3e-02] | 1.24e-02 | 0.0040 | 0.387 | 7.5 |
+| 9 | 153 | 16,836 | 6.71e-02 [6.3e-02, 7.1e-02] | 6.69e-02 | 0.0555 | 0.908 | 1.3 |
+| 10 | 155 | 17,053 | 7.42e-02 [7.0e-02, 7.8e-02] | 7.27e-02 | 0.0637 | 0.910 | 2.0 |
+| 11 | 153 | 16,831 | 1.01e-01 [9.7e-02, 1.1e-01] | 9.62e-02 | 0.0936 | 0.961 | 1.4 |
+| 12 | 155 | 17,053 | 1.51e-01 [1.5e-01, 1.6e-01] | 1.42e-01 | 0.1376 | 1.000 | -0.7 |
 | 15 | 152 | 16,739 | 3.07e-01 [3.0e-01, 3.1e-01] | 2.82e-01 | 0.2947 | 1.000 | -8.8 |
 | 18 | 130 | 14,327 | 4.05e-01 [4.0e-01, 4.1e-01] | 3.90e-01 | 0.4239 | 1.000 | -11.4 |
 
-At 3-6 mm, whole-frame BER is about twice the ID-agnostic BER. The extra errors fall in the ID and CRC
-fields, which the old headline didn't count.
+At 3-6 mm, whole-frame BER is clearly above the ID-agnostic BER (6 mm: 0.011 against 0.004). The extra
+errors fall in the ID and CRC fields, which the old headline didn't count.
 
 ## 10. Where the final numbers and figures will be
 
