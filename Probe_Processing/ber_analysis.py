@@ -2,36 +2,48 @@
 BER analysis for the inductive CAN probe (RTL-SDR near the CAN lines).
 
 How a capture is scored
-  1. Demodulate the IQ samples to an amplitude envelope (DC removal + Butterworth low-pass).
-  2. Find CAN-frame bursts in the envelope (detect_frames).
-  3. Decode each burst. An inductive pickup responds to dV/dt, so the envelope shows a sharp
-     spike on every rising CAN edge and a dip on every falling edge -- it does NOT follow the
-     bus level. edge_events() finds those spikes/dips with adaptive thresholds (scaled to the
-     capture's own spike amplitude) and each one sets the bit state outright (spike -> 1,
-     dip -> 0). The first dip in a burst is the start-of-frame edge, which fixes the 2 us bit
-     grid; each bit is then decided by a majority vote over the samples in its 2 us window.
+  1. Demodulate the IQ samples to an amplitude envelope (DC removal, magnitude, Butterworth low-pass).
+     The upconverter's LO leaks through and acts as an AM carrier, so the envelope rises and falls
+     with the probe voltage.
+  2. Find CAN-frame bursts in the envelope (detect_frames): stretches where the envelope's rolling
+     standard deviation is well above its idle level.
+  3. Decode each burst. The inductive pickup responds to dI/dt (first-order high-pass, tau = L/R
+     = 2 us), so the envelope shows a sharp spike on every rising CAN edge and a dip on every
+     falling edge -- it does NOT follow the bus level. edge_events() finds those spikes/dips with
+     adaptive thresholds (scaled to the capture's own spike amplitude) and each one sets the bit
+     state (spike -> 1, dip -> 0). The first dip in a burst is the start-of-frame edge, which fixes
+     the bit grid; each bit is decided by a majority vote over the samples in its bit window.
+     Frames sent back to back (after arbitration) share one burst; every start-of-frame in the
+     burst is decoded.
   4. Compare every decoded frame against the exact bits the firmware transmits (build_frame:
-     ID + payload + CRC-15 + bit stuffing). The three nodes (IDs 0x10/0x11/0x12) send the same
-     payload, so the ID is treated as irrelevant: only the bits all nodes share (start-of-frame,
-     control field, payload) are scored; the ID and the CRC computed from it are masked out.
-     The generator is validated against the oscilloscope capture (scope_frame_bits).
+     ID + payload + CRC-15 + bit stuffing). All nodes send the same payload, so each frame is
+     scored against whichever node's frame it matches best (whole frame, ID and CRC included).
 
-BER = wrong bits / compared bits over all decoded frames (ID-agnostic). ``ber_full`` additionally
-counts the ID and CRC bits, to show what the ID would add.
+Metrics per frame (all against that node's frame, SOF through the CRC delimiter):
+  errors_all / n_all          every wire bit, stuff bits included  -> "BER (stuffed)", the headline
+  errors_destuffed / n_destuffed  only the bits that are not stuff bits -> "BER (destuffed)"
+  errors / n_bits             only the bits all nodes share (SOF, control, payload) -> "ID-agnostic",
+                              kept for comparison with the October 2026 sweep
+
+Everything that depends on timing takes ``sample_rate`` and ``bit_rate``; nothing assumes 2 MS/s or
+500 kbit/s except the defaults.
 """
 
 import numpy as np
 import scipy.io
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, filtfilt, find_peaks
+from scipy.stats import beta
 
 BIT_RATE = 500e3
-BIT_PERIOD = 1 / BIT_RATE            # 2 us
-PROBE_FS = 2e6
-SAMPLES_PER_BIT = PROBE_FS * BIT_PERIOD   # 4 probe samples per bit
+BIT_PERIOD = 1 / BIT_RATE            # 2 us at the default bit rate
+PROBE_FS = 2e6                       # default; real captures carry their own rate in the sidecar JSON
+SAMPLES_PER_BIT = PROBE_FS * BIT_PERIOD
 
-# What the three ToF nodes transmit (see TimeOfFlight_Node*/.ino): same payload, IDs 0x10/0x11/0x12
+# What the transmit nodes send (see firmware/CanTx): same payload, IDs 0x10/0x11/0x12
 PAYLOAD = (0xCA, 0xFE, 0, 0, 0, 0, 0, 0)
+NODE_IDS = (0x10, 0x11, 0x12)
+TAIL_BITS = 12   # after the CRC delimiter: ACK slot, ACK delimiter, 7-bit EOF, 3-bit intermission
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +66,7 @@ def load_scope_data(path):
 # ---------------------------------------------------------------------------
 
 def demodulate_envelope(samples, sample_rate=PROBE_FS, cutoff_hz=750e3, order=4):
-    """DC-removal + magnitude + Butterworth low-pass."""
+    """DC-removal + magnitude + Butterworth low-pass (zero-phase)."""
     magnitude = np.abs(samples - np.mean(samples))
     b, a = butter(order, cutoff_hz / (sample_rate / 2), btype="low")
     return filtfilt(b, a, magnitude)
@@ -64,13 +76,14 @@ def demodulate_envelope(samples, sample_rate=PROBE_FS, cutoff_hz=750e3, order=4)
 # Step 2: frame bursts
 # ---------------------------------------------------------------------------
 
-def detect_frames(envelope, sample_rate=PROBE_FS, min_frame_us=100, max_frame_us=500,
-                  merge_gap_us=40, threshold_ratio=1.5):
-    """Find CAN-frame bursts: stretches where the envelope's rolling standard deviation
-    exceeds ``threshold_ratio`` x its idle level (the median). Bursts that are too short or
-    long to be a frame (glitches, start-up transient, AGC steps) or that touch either end of
-    the record are dropped. Returns [(start_sample, end_sample), ...]."""
-    window = max(int(round(10 * BIT_PERIOD * sample_rate)), 3) | 1
+def detect_frames(envelope, sample_rate=PROBE_FS, bit_rate=BIT_RATE, min_frame_bits=50, max_frame_bits=1000,
+                  merge_gap_bits=20, threshold_ratio=1.5):
+    """Find CAN-frame bursts: stretches where the envelope's rolling standard deviation (10-bit window)
+    exceeds ``threshold_ratio`` x its idle level (the median). Bursts shorter than ``min_frame_bits``
+    (glitches) or longer than ``max_frame_bits`` (AGC steps; several back-to-back frames fit) and bursts
+    touching either end of the record are dropped. Returns [(start_sample, end_sample), ...]."""
+    spb = sample_rate / bit_rate
+    window = max(int(round(10 * spb)), 3) | 1
     mean = uniform_filter1d(envelope, size=window, mode="nearest")
     mean_sq = uniform_filter1d(envelope ** 2, size=window, mode="nearest")
     local_std = np.sqrt(np.maximum(mean_sq - mean ** 2, 0))
@@ -80,14 +93,14 @@ def detect_frames(envelope, sample_rate=PROBE_FS, min_frame_us=100, max_frame_us
     starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
     if len(starts) == 0:
         return []
-    merge_gap = merge_gap_us * 1e-6 * sample_rate
+    merge_gap = merge_gap_bits * spb
     bursts = [[starts[0], ends[0]]]
     for start, end in zip(starts[1:], ends[1:]):
         if start - bursts[-1][1] < merge_gap:
             bursts[-1][1] = end
         else:
             bursts.append([start, end])
-    lo, hi = min_frame_us * 1e-6 * sample_rate, max_frame_us * 1e-6 * sample_rate
+    lo, hi = min_frame_bits * spb, max_frame_bits * spb
     return [(int(s), int(e)) for s, e in bursts if lo <= e - s <= hi and s > 0 and e < len(envelope)]
 
 
@@ -95,12 +108,13 @@ def detect_frames(envelope, sample_rate=PROBE_FS, min_frame_us=100, max_frame_us
 # Step 3: edge decoding
 # ---------------------------------------------------------------------------
 
-def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3):
+def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0):
     """Locate the spikes (rising CAN edges) and dips (falling edges) in the envelope.
 
     Works on the smoothed first difference. Per polarity, the detection threshold is ``frac``
     x the 90th-percentile peak height (so it scales with signal strength), but never below
-    ``floor_k`` x the idle noise. Returns (sample_indices, polarity) with polarity 1 = rising.
+    ``floor_k`` x the idle noise (robust MAD estimate). ``min_gap`` and ``refractory`` are in samples.
+    Returns (sample_indices, polarity) with polarity 1 = rising.
     """
     d = np.convolve(np.diff(envelope, prepend=envelope[0]), [0.25, 0.5, 0.25], "same")
     noise = 1.4826 * np.median(np.abs(d - np.median(d)))
@@ -115,7 +129,26 @@ def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3):
         idx += list(picked)
         pol += [polarity] * len(picked)
     order = np.argsort(idx)
-    return np.array(idx, dtype=int)[order], np.array(pol, dtype=int)[order]
+    idx, pol = np.array(idx, dtype=int)[order], np.array(pol, dtype=int)[order]
+    if refractory and len(idx):
+        # The pickup's response to an edge is a spike that decays back with tau = 2 us; the decay
+        # (and the filter's rebound) can look like an edge of the opposite polarity right after the
+        # real one. Drop an edge that follows an opposite-polarity edge by less than ``refractory``
+        # samples (no real CAN edge pair is closer than one bit).
+        keep = np.ones(len(idx), dtype=bool)
+        last_i, last_p = idx[0], pol[0]
+        for k in range(1, len(idx)):
+            if pol[k] != last_p and idx[k] - last_i < refractory:
+                keep[k] = False
+                continue
+            last_i, last_p = idx[k], pol[k]
+        idx, pol = idx[keep], pol[keep]
+    return idx, pol
+
+
+def edge_min_gap(samples_per_bit):
+    """Smallest spacing between two same-polarity edges: 3/4 of a bit (3 samples at 4 samples/bit)."""
+    return max(1, int(0.75 * samples_per_bit))
 
 
 def edge_state(length, idx, pol):
@@ -137,26 +170,45 @@ def majority_bits(stream, start, samples_per_bit, n_bits):
     return bits
 
 
-def decode_frames(samples, n_bits, threshold_ratio=1.5):
-    """Decode every frame burst in a capture into ``n_bits`` bits.
+def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
+    """Decode every frame in a capture into ``n_bits`` bits.
 
-    Returns (frames, envelope, state) where each frame is a dict with the burst's sample
-    range, its start-of-frame sample ``sof`` and the decoded ``bits``.
+    Returns (frames, envelope, state, bursts) where each frame is a dict with its burst's sample range,
+    its start-of-frame sample ``sof`` and the decoded ``bits``. A burst can hold several frames sent back
+    to back; after each frame the search for the next start-of-frame resumes past the frame's ACK, EOF
+    and intermission.
     """
-    envelope = demodulate_envelope(samples)
-    idx, pol = edge_events(envelope)
+    spb = sample_rate / bit_rate
+    envelope = demodulate_envelope(samples, sample_rate)
+    idx, pol = edge_events(envelope, min_gap=edge_min_gap(spb), refractory=0.75 * spb)
     state = edge_state(len(envelope), idx, pol)
+    falls_all = idx[pol == 0]
+    margin = 5 * spb                       # 20 samples at 500 kbit/s and 2 MS/s
+    # Start-of-frame to where the search for the next one may begin: past this frame's ACK slot (its last
+    # falling edge, at most n_bits after SOF) and 3 bits before the earliest next SOF (a frame one bit
+    # shorter than n_bits, + ACK slot/delimiter, EOF and intermission).
+    span = (n_bits + TAIL_BITS - 4) * spb
+    need = int(np.ceil(n_bits * spb)) + 1
 
+    bursts = detect_frames(envelope, sample_rate, bit_rate, threshold_ratio=threshold_ratio)
     frames = []
-    for start, end in detect_frames(envelope, threshold_ratio=threshold_ratio):
-        falls = idx[(pol == 0) & (idx >= start - 20) & (idx <= end + 20)]
-        if len(falls) == 0:
-            continue
-        sof = int(falls[0])
-        if sof + int(np.ceil(n_bits * SAMPLES_PER_BIT)) + 1 >= len(state):
-            continue
-        frames.append(dict(start=start, end=end, sof=sof, bits=majority_bits(state, sof, SAMPLES_PER_BIT, n_bits)))
-    return frames, envelope, state
+    for start, end in bursts:
+        search = start - margin
+        first = True
+        while True:
+            falls = falls_all[(falls_all >= search) & (falls_all <= end + margin)]
+            if len(falls) == 0:
+                break
+            sof = int(falls[0])
+            # a following frame needs room to be a frame (its burst extends well past its SOF)
+            if not first and sof > end - 40 * spb:
+                break
+            if sof + need >= len(state):
+                break
+            frames.append(dict(start=start, end=end, sof=sof, bits=majority_bits(state, sof, spb, n_bits)))
+            first = False
+            search = sof + span
+    return frames, envelope, state, bursts
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +216,7 @@ def decode_frames(samples, n_bits, threshold_ratio=1.5):
 # ---------------------------------------------------------------------------
 
 def crc15(bits):
+    """CAN CRC-15, polynomial 0x4599, initial value 0."""
     crc = 0
     for bit in bits:
         feedback = bit ^ ((crc >> 14) & 1)
@@ -199,11 +252,12 @@ def destuff(bits):
     return out
 
 
-def build_frame(can_id, data=PAYLOAD):
-    """Exact bits on the bus for a standard CAN frame, SOF through the CRC delimiter (the part
-    driven by the transmitter; ACK/EOF depend on the receivers). Returns (bits, fields) where
-    ``fields`` names the part of the frame each wire bit belongs to (stuff bits take the field of
-    the bit before them): sof / id / ctrl (RTR, IDE, r0, DLC) / data / crc / delim."""
+def frame_layout(can_id, data=PAYLOAD):
+    """Exact bits on the bus for a standard data frame, SOF through the CRC delimiter (the part driven by
+    the transmitter; the ACK slot is driven by the receivers). Returns (bits, fields, is_stuff):
+    ``fields`` names the part of the frame each wire bit belongs to (a stuff bit takes the field of the
+    bit before it): sof / id / ctrl (RTR, IDE, r0, DLC) / data / crc / delim. ``is_stuff`` marks the
+    stuff bits."""
     bits = [0] + [int(c) for c in f"{can_id:011b}"] + [0, 0, 0] + [int(c) for c in f"{len(data):04b}"]
     fields = ["sof"] + ["id"] * 11 + ["ctrl"] * 7
     for byte in data:
@@ -212,21 +266,35 @@ def build_frame(can_id, data=PAYLOAD):
     bits += [int(c) for c in f"{crc15(bits):015b}"]
     fields += ["crc"] * 15
 
-    out, out_fields, run, last = [], [], 0, None
+    out, out_fields, is_stuff, run, last = [], [], [], 0, None
     for bit, field in zip(bits, fields):
         out.append(bit)
         out_fields.append(field)
+        is_stuff.append(False)
         run = run + 1 if bit == last else 1
         last = bit
         if run == 5:
             out.append(1 - bit)
             out_fields.append(field)
+            is_stuff.append(True)
             last, run = 1 - bit, 1
-    return out + [1], out_fields + ["delim"]
+    return out + [1], out_fields + ["delim"], is_stuff + [False]
+
+
+def build_frame(can_id, data=PAYLOAD):
+    """(bits, fields) of frame_layout, SOF through the CRC delimiter."""
+    bits, fields, _ = frame_layout(can_id, data)
+    return bits, fields
 
 
 def build_frame_bits(can_id, data=PAYLOAD):
     return build_frame(can_id, data)[0]
+
+
+def bus_frame_bits(can_id, data=PAYLOAD):
+    """The full frame as it appears on the bus with a receiver present: SOF .. CRC delimiter, ACK slot
+    (dominant, driven by the receivers), ACK delimiter and 7-bit EOF."""
+    return build_frame_bits(can_id, data) + [0, 1] + [1] * 7
 
 
 def parse_frame(bits):
@@ -243,37 +311,46 @@ def parse_frame(bits):
                 crc_ok=int("".join(map(str, d[end:end + 15])), 2) == crc15(d[:end]))
 
 
-def scope_frame_bits(scope_path):
-    """The frame in an oscilloscope capture, decided bit by bit (majority vote) from its start-of-frame
-    edge (clean threshold at the midpoint of the two logic levels; the scope is high-SNR)."""
+def scope_frame_bits(scope_path, bit_rate=BIT_RATE):
+    """The first frame in an oscilloscope capture, decided bit by bit (majority vote) from its start-of-frame
+    edge (clean threshold at the midpoint of the two logic levels; the scope is high-SNR). Returns
+    (bits, level, fs, sof_sample)."""
     data, fs = load_scope_data(scope_path)
     lo, hi = np.percentile(data, 2), np.percentile(data, 98)
     level = (data > (lo + hi) / 2).astype(int)
     edges = np.where(np.diff(level) != 0)[0] + 1
-    spb = fs * BIT_PERIOD
-    n_bits = int(round((edges[-1] - edges[0]) / spb))
-    return majority_bits(level, edges[0], spb, n_bits)
+    spb = fs / bit_rate
+    sof = edges[0]
+    n_bits = int(round((edges[-1] - sof) / spb))
+    return majority_bits(level, sof, spb, n_bits), level, fs, sof
 
 
-def check_ground_truth(scope_path, can_id=0x10):
-    """Generated frame vs the oscilloscope capture -> (matching_bits, compared_bits)."""
-    truth, scope = build_frame_bits(can_id), scope_frame_bits(scope_path)
-    n = min(len(truth), len(scope))
-    return int(np.sum(np.array(truth[:n]) == scope[:n])), n
+def check_ground_truth(scope_path, can_id=None, bit_rate=BIT_RATE):
+    """Generated frame vs the oscilloscope capture -> (matching_bits, compared_bits, node).
+    With can_id=None the node whose frame matches best is used."""
+    scope = scope_frame_bits(scope_path, bit_rate)[0]
+    best = None
+    for node in ([can_id] if can_id is not None else NODE_IDS):
+        truth = build_frame_bits(node)
+        n = min(len(truth), len(scope))
+        match = int(np.sum(np.array(truth[:n]) == scope[:n]))
+        if best is None or match > best[0]:
+            best = (match, n, node)
+    return best
 
 
 # ---------------------------------------------------------------------------
 # Step 4: score a capture
 # ---------------------------------------------------------------------------
 
-NODE_IDS = (0x10, 0x11, 0x12)   # the three ToF nodes: same payload, different ID (and therefore CRC)
-TRUTH, MASK = {}, {}
+TRUTH, MASK, STUFF = {}, {}, {}
 for _id in NODE_IDS:
-    _bits, _fields = build_frame(_id)
+    _bits, _fields, _stuff = frame_layout(_id)
     TRUTH[_id] = np.array(_bits)
-    # ID-agnostic scoring: only the bits every node shares. The ID field differs by design and the
-    # CRC is computed from the ID, so both are excluded (the CRC delimiter is a fixed 1 and excluded too).
+    # ID-agnostic scoring: only the bits every node shares (the ID differs by design and the CRC is
+    # computed from the ID, so both are excluded; the CRC delimiter is excluded too).
     MASK[_id] = np.array([f in ("sof", "ctrl", "data") for f in _fields])
+    STUFF[_id] = np.array(_stuff)
 N_BITS = max(len(t) for t in TRUTH.values())
 
 
@@ -281,7 +358,7 @@ def closest_truth(bits, id_agnostic=True):
     """Which node's frame ``bits`` most resembles, and the errors against it.
 
     id_agnostic=True  compares only the ID-independent bits (SOF, control, payload) and never looks
-                      at the ID or CRC, so the ID cannot cause an error. Returns (node, errors, bits compared).
+                      at the ID or CRC. Returns (node, errors, bits compared).
     id_agnostic=False compares the whole frame including ID and CRC.
     """
     best = None
@@ -301,27 +378,71 @@ def frame_ok(bits):
     return bool(parsed and parsed["crc_ok"] and parsed["id"] in NODE_IDS and parsed["data"] == PAYLOAD)
 
 
-def score_capture(samples, threshold_ratio=1.5):
-    """Decode every frame in a capture and score it.
+def estimate_snr_db(envelope, bursts, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
+    """SNR of the envelope: signal power = envelope variance inside frame bursts minus the variance in the
+    idle gaps between them; noise power = the idle variance. Idle samples within 10 bits of a burst are
+    left out. Returns (snr_db, active_var, idle_var); snr_db is nan when it cannot be estimated."""
+    guard = int(10 * sample_rate / bit_rate)
+    active = np.zeros(len(envelope), dtype=bool)
+    near = np.zeros(len(envelope), dtype=bool)
+    for s, e in bursts:
+        active[s:e] = True
+        near[max(s - guard, 0):e + guard] = True
+    idle = ~near
+    if active.sum() < 10 or idle.sum() < 10:
+        return float("nan"), float("nan"), float("nan")
+    idle_var = float(np.var(envelope[idle]))
+    active_var = float(np.mean((envelope[active] - np.mean(envelope[idle])) ** 2))
+    signal = active_var - idle_var
+    snr = 10 * np.log10(signal / idle_var) if signal > 0 and idle_var > 0 else float("nan")
+    return float(snr), active_var, idle_var
 
-    Headline BER (``ber``): ID-agnostic -- wrong bits / compared bits over the SOF, control and
-    payload bits only. ``ber_full`` is the same frames scored over the whole frame, ID and CRC
-    included, against the closest node frame; it is reported to show what the ID would add.
-    """
-    frames, envelope, state = decode_frames(samples, N_BITS, threshold_ratio)
+
+def score_frame(bits):
+    """All per-frame scores for one decoded frame (see the module docstring)."""
+    f = {}
+    f["node"], f["errors"], f["n_bits"] = closest_truth(bits)
+    f["node_full"], f["errors_full"], f["n_bits_full"] = closest_truth(bits, id_agnostic=False)
+    truth, stuffed = TRUTH[f["node_full"]], STUFF[f["node_full"]]
+    wrong = bits[:len(truth)] != truth
+    f["errors_all"], f["n_all"] = int(wrong.sum()), len(truth)
+    f["errors_destuffed"], f["n_destuffed"] = int((wrong & ~stuffed).sum()), int((~stuffed).sum())
+    f["ok"] = frame_ok(bits)          # stricter, independent check: valid CRC + known ID + payload
+    f["perfect"] = f["errors"] == 0   # no wrong bits among the ID-agnostic bits
+    f["frame_error"] = f["errors_all"] > 0
+    return f
+
+
+def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
+    """Decode every frame in a capture and score it (see the module docstring for the metrics)."""
+    frames, envelope, state, bursts = decode_frames(samples, N_BITS, threshold_ratio, sample_rate, bit_rate)
     for f in frames:
-        f["node"], f["errors"], f["n_bits"] = closest_truth(f["bits"])
-        f["node_full"], f["errors_full"], f["n_bits_full"] = closest_truth(f["bits"], id_agnostic=False)
-        f["ok"] = frame_ok(f["bits"])          # stricter, independent check: valid CRC + known ID + payload
-        f["perfect"] = f["errors"] == 0        # no wrong bits among the scored (ID-agnostic) bits
-    errors, n_bits = sum(f["errors"] for f in frames), sum(f["n_bits"] for f in frames)
-    errors_full, n_bits_full = sum(f["errors_full"] for f in frames), sum(f["n_bits_full"] for f in frames)
-    return dict(frames=frames, envelope=envelope, state=state, n_frames=len(frames),
-                n_ok=sum(f["ok"] for f in frames), n_perfect=sum(f["perfect"] for f in frames),
-                errors=errors, n_bits=n_bits,
-                ber=errors / n_bits if n_bits else float("nan"),
-                errors_full=errors_full, n_bits_full=n_bits_full,
-                ber_full=errors_full / n_bits_full if n_bits_full else float("nan"))
+        f.update(score_frame(f["bits"]))
+    total = lambda key: sum(f[key] for f in frames)
+    rate = lambda e, n: e / n if n else float("nan")
+    snr_db, _, _ = estimate_snr_db(envelope, bursts, sample_rate, bit_rate)
+    out = dict(frames=frames, envelope=envelope, state=state, bursts=bursts, n_frames=len(frames),
+               n_ok=total("ok"), n_perfect=total("perfect"), n_frame_errors=total("frame_error"),
+               snr_db=snr_db, duration_s=len(samples) / sample_rate, sample_rate=sample_rate, bit_rate=bit_rate)
+    for key, n_key in (("errors", "n_bits"), ("errors_full", "n_bits_full"), ("errors_all", "n_all"),
+                       ("errors_destuffed", "n_destuffed")):
+        out[key], out[n_key] = total(key), total(n_key)
+    out["ber"] = rate(out["errors"], out["n_bits"])                       # ID-agnostic (October 2026 headline)
+    out["ber_full"] = rate(out["errors_full"], out["n_bits_full"])
+    out["ber_stuffed"] = rate(out["errors_all"], out["n_all"])            # new headline
+    out["ber_destuffed"] = rate(out["errors_destuffed"], out["n_destuffed"])
+    out["fer"] = rate(out["n_frame_errors"], len(frames))
+    return out
+
+
+def clopper_pearson(errors, n, confidence=0.95):
+    """Exact (Clopper-Pearson) binomial interval for errors/n. With 0 errors the upper bound is about 3/n."""
+    if n == 0:
+        return float("nan"), float("nan")
+    alpha = 1 - confidence
+    lo = 0.0 if errors == 0 else float(beta.ppf(alpha / 2, errors, n - errors + 1))
+    hi = 1.0 if errors == n else float(beta.ppf(1 - alpha / 2, errors + 1, n - errors))
+    return lo, hi
 
 
 def chance_ber(n_frames=3000, seed=0, id_agnostic=True):
