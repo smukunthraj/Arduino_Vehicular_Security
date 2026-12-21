@@ -6,6 +6,8 @@ Guided capture session for the inductive CAN probe: distance, bit-rate and place
     python Probe_Processing/run_experiment.py --session DIR --redo 500k_CAN-H_5mm_t3
                                                                record one capture again
     python Probe_Processing/run_experiment.py --analyze DIR    analyze a session (no SDR needed)
+    python Probe_Processing/run_experiment.py --check-sdr 1000 2 s test capture (bit rate in kbit/s), nothing saved
+    python Probe_Processing/run_experiment.py --plan           list the steps
 
 The script walks through STEPS below. Before each step it tells you what to set (probe distance,
 placement, and when to reflash the boards for a new bit rate), waits for Enter, records TRIALS captures
@@ -369,12 +371,29 @@ def analyze(session):
     print(f"\nResults in {os.path.join(session, 'results')}, figures in {os.path.join(session, 'figures')}")
 
 
+def check_sdr(bit_rate):
+    """Record 2 s, report whether the host kept up and what the probe sees. Saves nothing."""
+    sdr = Sdr()
+    try:
+        sdr.set_rate(SAMPLE_RATE[bit_rate])
+        iq, info = sdr.record(2.0)
+    finally:
+        sdr.close()
+    r = ba.score_capture(iq, sample_rate=info["sample_rate_hz"], bit_rate=bit_rate)
+    ok = info["streaming_ratio"] is not None and info["streaming_ratio"] <= 1.02
+    print(f"sample rate {info['sample_rate_hz']:.0f} S/s, gain {info['gain_db']} dB, {info['samples']:,} samples in "
+          f"{info['wall_s']} s, streaming ratio {info['streaming_ratio']} ({'OK, no dropped samples' if ok else 'samples DROPPED'})")
+    print(f"{r['n_frames']} frames (~{N_TX_NODES * 1000 / TX_PERIOD_MS * 2:.0f} sent), BER {r['ber_stuffed']:.4f}, SNR {r['snr_db']:.1f} dB")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--session", help="session folder to continue (default: a new one)")
     parser.add_argument("--redo", metavar="CAPTURE", help="record one capture again, e.g. 500k_CAN-H_5mm_t3")
     parser.add_argument("--analyze", metavar="DIR", help="only analyze a session folder")
     parser.add_argument("--plan", action="store_true", help="print the steps and exit")
+    parser.add_argument("--check-sdr", metavar="KBPS", type=int, nargs="?", const=500,
+                        help="2 s test capture at the sample rate for this bit rate (default 500); nothing is saved")
     args = parser.parse_args()
 
     if args.plan:
@@ -383,6 +402,9 @@ def main():
         return
     if args.analyze:
         analyze(args.analyze)
+        return
+    if args.check_sdr:
+        check_sdr(args.check_sdr * 1000)
         return
     session = args.session or os.path.join(HERE, "sessions", datetime.datetime.now().strftime("%Y-%m-%d_%H%M"))
     try:

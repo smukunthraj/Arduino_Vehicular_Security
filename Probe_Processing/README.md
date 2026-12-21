@@ -1,57 +1,78 @@
 # Probe processing
 
-Measures how well an inductive pickup + RTL-SDR (125 MHz upconverter, 2 MS/s) can read the testbench's
-500 kbps CAN traffic at different probe distances.
+Measures how well an inductive pickup + upconverter + RTL-SDR reads CAN traffic: BER versus probe distance,
+bit rate and probe placement. How the analysis works, and what to write in the paper: see
+[METHODOLOGY_NOTES.md](METHODOLOGY_NOTES.md).
 
-## Run a sweep
+## 1. Flash the boards
+
+Use `firmware/CanTx/CanTx.ino` on three Uno R4 Minima boards. Change only the settings block at the top:
+
+| Board | `NODE_ID` | `BIT_RATE` |
+|---|---|---|
+| A | `0x10` | `CanBitRate::BR_500k` to start |
+| B | `0x11` | same |
+| C | `0x12` | same |
+
+- Leave `TX_PERIOD_MS` at 7.
+- The boards don't need a computer attached, only power.
+- **LED:** a slow blink means the board is sending. Fast flicker means frames are failing (usually no other
+  node on the bus, or a bit-rate mismatch). Solid means CAN failed to start.
+- The 4th Minima, the display node or the WiFi board aren't needed. Unplug them from the bus, or flash them
+  with the same bit rate.
+- The capture script tells you when to reflash all three boards for a new bit rate (1000k, then 250k, then
+  125k).
+
+## 2. Run the session
 
 ```bash
 source .venv/bin/activate
-python Probe_Processing/distance_sweep.py
+python Probe_Processing/run_experiment.py --check-sdr          # 2 s test: no dropped samples, frames seen
+python Probe_Processing/run_experiment.py                      # the guided session
 ```
 
-The script walks through the locations in `DISTANCES_MM` (0 = baseline, then 1, 2, 3 ... 20 mm), waits for you
-to place the probe and press Enter, records 10 captures (`REPEATS`), and reports how many CAN frames decoded
-correctly, the mean BER and its standard deviation across the captures right away. At any prompt: `r` redoes the previous location, `q` finishes early.
-When it's done it analyzes everything and writes one self-contained folder, `sweeps/<date_time>/`:
+- **What it asks for:** before each condition it says where to put the probe (distance, which wire) and when
+  to reflash. Press Enter and it records 5 captures of 4 s, printing frames, BER and SNR for each.
+- **At the prompt:** `s` skips a condition, `r` redoes the previous one, `q` quits.
+- **Continue later:** `--session Probe_Processing/sessions/<folder>`. Captures already on disk are skipped.
+- **Redo one capture:** `--session <folder> --redo 500k_CAN-H_5mm_t3`.
+- **Oscilloscope (4 times, at 5 mm for each bit rate):** on the MSO24, probe CAN-H or CAN-L, trigger on the
+  first edge and save the waveform as `.mat` (or `.csv`). Copy it to the path the script prints, any time
+  before analysis.
+- **List all steps:** `--plan`.
+
+The session is 16 conditions and 80 captures, which takes roughly 1-1.5 hours including probe moves,
+3 reflash rounds and the 4 scope saves.
+
+## 3. Analyze
+
+```bash
+python Probe_Processing/run_experiment.py --analyze Probe_Processing/sessions/<folder>
+```
+
+Writes into the session folder:
 
 | Path | What it is |
 |---|---|
-| `summary.md` | start here: setup, results table, quick reads, draft figure captions, caveats |
-| `figures/fig1_ber_vs_distance` | mean BER with +/-1 SD across captures + % of frames decoded, vs distance (`.png` and `.pdf`) |
-| `figures/fig2_overlay_montage` | reference vs decoded waveform overlaid, one frame per distance |
-| `figures/fig3_error_by_bit_position` | where in the frame the errors fall, by distance |
-| `figures/fig4_ground_truth_validation` | generated reference frame overlaid on the oscilloscope trace (111/111 bits) |
-| `figures/overlays/<location>_overlay.png` | one location in detail: probe envelope (same scale at every location) + overlay |
-| `results/ber_vs_distance.csv` | summary per location (BER, SD across captures, 95% CI over frames, frames, % decoded, ...) |
-| `results/ber_by_capture.csv`, `per_frame.csv`, `ber_by_bit_position.csv` | the same data at finer grain |
-| `results/results_table.md` / `.tex` | the summary table, ready to paste (LaTeX needs `booktabs`) |
-| `raw/*_probe.npy` | raw captures (git-ignored) |
-| `run_info.json` | the settings used (gain, captures, locations, sample rate) |
+| `results/results.csv` | every metric, one row per capture and one per condition (`row_type`) |
+| `results/results_table.md`, `.tex` | condition table, ready to paste (LaTeX needs `booktabs`) |
+| `results/scope_validation.csv` | generated reference frame vs oscilloscope, per bit rate |
+| `figures/fig_*.pdf` | paper figures, 3.5 in wide (`.png` copies for a quick look) |
+| `raw/*_probe.npy`, `raw/*.json` | IQ captures (git-ignored) and their sidecars (settings read back from the dongle) |
 
-Re-analyze an earlier run without the dongle (regenerates everything above):
-`python Probe_Processing/distance_sweep.py --analyze Probe_Processing/sweeps/<folder>`
+## Tests
 
-## How BER is measured
-
-The inductive probe senses edges (dV/dt), not bus levels: every rising CAN edge is a spike in the
-demodulated envelope and every falling edge a dip. `ber_analysis.py` detects those, reads each frame's
-bits (majority vote per 2 us bit) on a grid anchored to its own start-of-frame edge, and compares them
-with the frame the firmware actually transmits (ID + payload `CA FE 00...` + CRC-15 + stuff bits).
-
-The three ToF nodes (IDs 0x10/0x11/0x12) send the same payload, so **the ID does not count as an error**:
-only the bits every node shares (start-of-frame, control field, 8-byte payload: 82-83 bits) are scored. The ID
-and the CRC (computed from the ID) are masked out. The CSVs also keep a `ber_incl_id_crc` column for
-comparison. Note the frames differ in length (0x10 is one stuff bit longer), so scoring against one fixed
-node's frame is wrong; each frame is matched to whichever node layout fits its shared bits best.
-
-The generated frame is validated against `Oscilloscope_Processing/osc_data.mat` (111/111 bits match for ID 0x10).
-"Chance" BER (decoding noise) is about 0.47, so that is the ceiling on a meaningless result.
+```bash
+python Probe_Processing/tests/test_ber_analysis.py
+```
 
 ## Layout
 
-- `distance_sweep.py` - the script you run (capture + guided prompts + analysis)
-- `ber_analysis.py` - decoding, ground truth and scoring
-- `paper_outputs.py` - builds the figures and tables above from a scored sweep
-- `sweeps/` - one folder per run
-- `old/` - earlier scripts, results and the first sweep (re-analyzed); nothing here is needed to run a sweep
+- `run_experiment.py`: the script you run (capture and analysis)
+- `ber_analysis.py`: demodulation, decoding, reference frames, scoring
+- `figures.py`: figures and tables
+- `tests/`: unit tests and a synthetic end-to-end test (the synthetic signal exists only there)
+- `sessions/`: one folder per measurement session
+- `sweeps/2026-10-16_1111/`: the October 2026 distance sweep (old firmware, old scripts)
+- `old/`: earlier scripts and results, including the October sweep scripts (`distance_sweep.py`,
+  `paper_outputs.py`); nothing there is needed now
