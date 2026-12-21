@@ -1,7 +1,8 @@
 # Methodology notes for the paper
 
 Hand this file to the writing chats. It describes exactly what the code does, every choice that the
-Methodology section should state, and what changed from earlier versions of the analysis.
+Methodology section should state, and what changed from earlier versions of the analysis. For a
+shorter process-and-results summary written for the paper, see `PAPER_SUMMARY.md`.
 
 **Status (2026-12-21): data collection is done.** The paper uses two measured sessions, both scored by
 the same final decoder:
@@ -125,7 +126,7 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 
 - **Main ground truth:** the reference frames generated from the known firmware (section 3, step 7). There's
   no monitor/logger node. With a fixed, known payload and three known IDs it isn't needed.
-- **Oscilloscope check:** Tektronix MSO24, 10 MS/s, one capture per bit rate at the 5 mm sweep point. The
+- **Oscilloscope check:** Tektronix MSO24, 10 MS/s. One existing capture at 500k (no new ones were taken). The
   generated frame is compared bit by bit with the trace. The existing capture (`osc_data.mat`, channel CH2,
   node 0x10, 500k) matches **111/111 bits**. Correction to earlier notes: that trace is **CAN-L**, not CAN-H
   (idle 2.3 V, dominant 1.4 V). The code works out the polarity itself, so either wire can be probed.
@@ -169,9 +170,10 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
    old values: 100-500 us burst limits became 50-1000 bits, 40 us merge gap became 20 bits, and the
    3-sample minimum edge spacing became 3/4 bit.
 6. **Statistics:** exact Clopper-Pearson intervals on pooled bits. Before: bootstrap over frames.
-7. **Larger dataset:** about 950,000 bits per condition, against about 12,500 (ID-agnostic) in October.
+7. **Larger dataset (December session):** about 945,000 bits per condition, against about 17,000 per
+   distance in the October sweep that the distance curve uses.
 8. **Probe position along the bus specified** (section 2): all transmitters on one side of the probe.
-   Polarity is chosen once per capture (section 3, step 6). A per-frame detector was also tried: it works
+   Polarity is chosen once per placement (section 3, step 6). A per-frame detector was also tried: it works
    at close range, but noise fools it beyond about 8 mm, so it is used only as the placement check.
 9. **Sample rate read from the device and stored per capture.** Correction: all captures, old and new, are
    2.0 MS/s. An old code comment said 2.048 MS/s, but the code always requested 2.0 MS/s. Scoring the
@@ -282,8 +284,8 @@ coil orientation fixed for the whole session. All 3 boards were detected at abou
 How to read it:
 - **0 mm:** trials 1-2 gave BER 2e-4 and 4e-4; trials 3-5 gave 1.9e-2, 2.9e-3 and 1.6e-3, at the same
   signal and noise. This is the receiver gain wander (section 8); the pooled 4.8e-3 includes it.
-- **Usable range on CAN-H at this spot was about 2-4 mm,** much shorter than October (decoding out to
-  15-18 mm). Noise was the same in every capture (slope noise 2.6-2.8 x 1e-3); the signal fell from about
+- **Usable range on CAN-H at this spot was about 2-4 mm,** much shorter than October (BER 1% at 6 mm,
+  7% at 9-10 mm). Noise was the same in every capture (slope noise 2.6-2.8 x 1e-3); the signal fell from about
   30 dB to the 12 dB floor between 0 and 5 mm.
 - **Centered (21 dB) and CAN-L (17 dB) at 5 mm beat CAN-H at 5 mm (12 dB).** Physically, CAN-H and CAN-L
   carry opposite currents. Between the wires their fields add; outside the pair they cancel more and more
