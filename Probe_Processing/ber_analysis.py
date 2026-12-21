@@ -55,10 +55,33 @@ def load_probe_iq(path):
 
 
 def load_scope_data(path):
+    """An oscilloscope trace saved on the Tektronix MSO24: MATLAB ``.mat`` (fields ``data`` and
+    ``sampleInterval``) or ``.csv`` (header lines, then time,voltage rows). Returns (volts, sample_rate)."""
+    if path.lower().endswith(".csv"):
+        rows = []
+        with open(path) as f:
+            for line in f:
+                parts = line.strip().split(",")
+                try:
+                    rows.append((float(parts[-2]), float(parts[-1])))
+                except (ValueError, IndexError):
+                    continue          # header line
+        t, data = np.array(rows).T
+        return data, float(1.0 / np.median(np.diff(t)))
     mat = scipy.io.loadmat(path)
     data = mat["data"].squeeze()
     sample_rate = float(1.0 / mat["sampleInterval"].squeeze())
     return data, sample_rate
+
+
+def scope_logic(data):
+    """Scope trace -> logic level (1 = recessive), threshold at the midpoint of the two levels. The record
+    starts on an idle (recessive) bus, which sets the polarity, so CAN-H and CAN-L both work."""
+    lo, hi = np.percentile(data, 2), np.percentile(data, 98)
+    level = (data > (lo + hi) / 2).astype(int)
+    if level[: max(len(level) // 100, 5)].mean() < 0.5:
+        level = 1 - level
+    return level
 
 
 # ---------------------------------------------------------------------------
@@ -313,11 +336,10 @@ def parse_frame(bits):
 
 def scope_frame_bits(scope_path, bit_rate=BIT_RATE):
     """The first frame in an oscilloscope capture, decided bit by bit (majority vote) from its start-of-frame
-    edge (clean threshold at the midpoint of the two logic levels; the scope is high-SNR). Returns
+    edge (scope_logic: clean threshold; the scope is high-SNR). Returns
     (bits, level, fs, sof_sample)."""
     data, fs = load_scope_data(scope_path)
-    lo, hi = np.percentile(data, 2), np.percentile(data, 98)
-    level = (data > (lo + hi) / 2).astype(int)
+    level = scope_logic(data)
     edges = np.where(np.diff(level) != 0)[0] + 1
     spb = fs / bit_rate
     sof = edges[0]
