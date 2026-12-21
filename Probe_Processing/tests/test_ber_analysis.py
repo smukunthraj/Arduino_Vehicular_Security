@@ -112,6 +112,13 @@ def test_inverted_capture():
     assert ba.score_capture(iq, polarity="normal")["n_ok"] == 0
 
 
+def test_real_sample_rate_does_not_change_decoding():
+    # the dongle reports 2,000,000.05 S/s for a 2 MS/s request; decoding must match the nominal rate
+    iq, _ = synthetic_capture(500e3, 2e6, snr_amp=30)
+    a, b = ba.score_capture(iq), ba.score_capture(iq, sample_rate=2000000.052982)
+    assert a["errors_all"] == b["errors_all"] and a["n_frames"] == b["n_frames"]
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:

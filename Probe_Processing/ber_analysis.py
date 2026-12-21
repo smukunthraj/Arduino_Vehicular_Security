@@ -182,7 +182,7 @@ def edge_events(envelope, frac=0.4, floor_k=3.0, min_gap=3, refractory=0, decay_
 
 def edge_min_gap(samples_per_bit):
     """Smallest spacing between two same-polarity edges: 3/4 of a bit (3 samples at 4 samples/bit)."""
-    return max(1, int(0.75 * samples_per_bit))
+    return max(1, int(round(0.75 * samples_per_bit, 3)))
 
 
 def edge_state(length, idx, pol):
@@ -232,8 +232,10 @@ def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bi
     """
     spb = sample_rate / bit_rate
     envelope = demodulate_envelope(samples, sample_rate)
-    idx, pol = edge_events(envelope, min_gap=edge_min_gap(spb), refractory=0.75 * spb,
-                           decay_window=decay_tau_mult * PROBE_TAU * sample_rate, decay_ratio=decay_ratio)
+    # Windows in samples, rounded to 1/1000 sample: the dongle's real rate (e.g. 2,000,000.05 S/s) must not
+    # move a window edge from exactly 3 samples to 3.0000001 and change which edges are kept.
+    idx, pol = edge_events(envelope, min_gap=edge_min_gap(spb), refractory=round(0.75 * spb, 3),
+                           decay_window=round(decay_tau_mult * PROBE_TAU * sample_rate, 3), decay_ratio=decay_ratio)
     state = edge_state(len(envelope), idx, pol)
     height = np.abs(edge_slope(envelope)[idx])
     if auto_polarity:
