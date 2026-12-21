@@ -203,7 +203,7 @@ def record_trial(sdr, session, step, trial):
         warn += f"  WARNING: host fell behind the dongle (ratio {info['streaming_ratio']}), samples were likely dropped"
     if r["n_frames"] < 0.5 * expected and step["distance_mm"] <= 10:
         warn += "  WARNING: few frames -- are all three boards sending at this bit rate?"
-    print(f"  trial {trial}: {r['n_frames']} frames (~{expected:.0f} sent), BER {r['ber_stuffed']:.4f}, "
+    print(f"  trial {trial}: {r['n_frames']} frames (~{expected:.0f} sent), {r['polarity']}, BER {r['ber_stuffed']:.4f}, "
           f"SNR {r['snr_db']:.1f} dB{warn}")
 
 
@@ -344,12 +344,14 @@ def tidy_rows(caps):
     rows = []
     for c in sorted(caps, key=lambda c: (c["key"], c["trial"])):
         rows.append(metric_row("capture", [c], condition=c["key"], experiments="+".join(c["experiments"]),
-                               bit_rate=c["bit_rate"], placement=c["placement"], distance_mm=c["distance_mm"], trial=c["trial"]))
+                               bit_rate=c["bit_rate"], placement=c["placement"], distance_mm=c["distance_mm"], trial=c["trial"],
+                               polarity=c["polarity"]))
     for key in sorted({c["key"] for c in caps}):
         group = [c for c in caps if c["key"] == key]
         g = group[0]
         rows.append(metric_row("condition", group, condition=key, experiments="+".join(g["experiments"]),
-                               bit_rate=g["bit_rate"], placement=g["placement"], distance_mm=g["distance_mm"], trial=""))
+                               bit_rate=g["bit_rate"], placement=g["placement"], distance_mm=g["distance_mm"], trial="",
+                               polarity="+".join(sorted({c["polarity"] for c in group}))))
     return rows
 
 
@@ -427,7 +429,7 @@ def check_sdr(bit_rate):
               "(their current passes the probe in the opposite direction). Move the probe along the bus so that all "
               "three transmitting boards are on the same side of it, e.g. between the last board and the terminating resistor.")
     elif flipped:
-        print("  Placement OK: all boards' frames have the same polarity.")
+        print(f"  Placement OK: all boards' frames have the same polarity ({r['polarity']}; either is fine).")
 
 
 def main():

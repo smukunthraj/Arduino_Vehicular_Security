@@ -73,7 +73,13 @@ data; the synthetic signal in `tests/` is used only to test the code.
    centre sample).
    - **Back-to-back frames (new):** when frames follow each other after arbitration, the search for the
      next SOF resumes after this frame's ACK slot, and every frame in the burst is decoded.
-6. **Reference frame:** the exact on-bus bits for each node are generated in software: SOF, ID, RTR, IDE,
+6. **Capture polarity (new):** the sign of every spike depends on the wire under the probe (CAN-L current
+   flows opposite to CAN-H), the coil orientation, and which side of the probe the transmitters are on.
+   Each capture is decoded both ways: normal (SOF = dip) and inverted (SOF = spike, all bits inverted).
+   Inverted is kept if it yields at least 5 frames with a valid CRC and at least twice as many as normal.
+   The decision uses only the frames' own CRCs, not the reference frames, and is stored per capture
+   (`polarity` column).
+7. **Reference frame:** the exact on-bus bits for each node are generated in software: SOF, ID, RTR, IDE,
    r0, DLC, data, CRC-15 (polynomial 0x4599), bit stuffing over SOF through CRC, then the CRC delimiter.
    Each decoded frame is scored against the node whose whole frame it matches best.
 
@@ -107,7 +113,7 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 
 ## 5. Ground truth and validation
 
-- **Main ground truth:** the reference frames generated from the known firmware (section 3, step 6). There's
+- **Main ground truth:** the reference frames generated from the known firmware (section 3, step 7). There's
   no monitor/logger node. With a fixed, known payload and three known IDs it isn't needed.
 - **Oscilloscope check:** Tektronix MSO24, 10 MS/s, one capture per bit rate at the 5 mm sweep point. The
   generated frame is compared bit by bit with the trace. The existing capture (`osc_data.mat`, channel CH2,
@@ -154,8 +160,8 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 6. **Statistics:** exact Clopper-Pearson intervals on pooled bits. Before: bootstrap over frames.
 7. **Larger dataset:** about 950,000 bits per condition, against about 12,500 (ID-agnostic) in October.
 8. **Probe position along the bus specified** (section 2): all transmitters on one side of the probe.
-   A per-frame polarity detector was tried; it works at close range but noise fools it beyond about
-   8 mm, so it is used only as the placement check.
+   Polarity is chosen once per capture (section 3, step 6). A per-frame detector was also tried: it works
+   at close range, but noise fools it beyond about 8 mm, so it is used only as the placement check.
 9. **Sample rate read from the device and stored per capture.** Correction: all captures, old and new, are
    2.0 MS/s. An old code comment said 2.048 MS/s, but the code always requested 2.0 MS/s. Scoring the
    October 0 mm capture as 2.048 MS/s gives BER 0.37 instead of 0.0000, which confirms the true rate is 2.0.

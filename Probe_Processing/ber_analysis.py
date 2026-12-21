@@ -215,7 +215,7 @@ def pick_sof(sel, height, weak_ratio=0.5):
 
 
 def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE, auto_polarity=False,
-                  decay_tau_mult=2.0, decay_ratio=0.5):
+                  decay_tau_mult=2.0, decay_ratio=0.5, invert_all=False):
     """Decode every frame in a capture into ``n_bits`` bits.
 
     Returns (frames, envelope, state, bursts) where each frame is a dict with its burst's sample range,
@@ -236,8 +236,11 @@ def decode_frames(samples, n_bits, threshold_ratio=1.5, sample_rate=PROBE_FS, bi
                            decay_window=decay_tau_mult * PROBE_TAU * sample_rate, decay_ratio=decay_ratio)
     state = edge_state(len(envelope), idx, pol)
     height = np.abs(edge_slope(envelope)[idx])
-    starts_all = idx if auto_polarity else idx[pol == 0]
-    start_pol = pol if auto_polarity else pol[pol == 0]
+    if auto_polarity:
+        starts_all, start_pol = idx, pol
+    else:
+        sof_pol = 1 if invert_all else 0          # inverted capture: the SOF shows as a spike
+        starts_all, start_pol = idx[pol == sof_pol], pol[pol == sof_pol]
     margin = 5 * spb                       # 20 samples at 500 kbit/s and 2 MS/s
     # Start-of-frame to where the search for the next one may begin: past this frame's ACK slot (its last
     # falling edge, at most n_bits after SOF) and 3 bits before the earliest next SOF (a frame one bit
@@ -472,10 +475,22 @@ def score_frame(bits):
     return f
 
 
-def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE, auto_polarity=False):
-    """Decode every frame in a capture and score it (see the module docstring for the metrics)."""
+def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=BIT_RATE, auto_polarity=False,
+                  polarity="auto"):
+    """Decode every frame in a capture and score it (see the module docstring for the metrics).
+
+    polarity: "normal" (SOF = dip), "inverted" (SOF = spike, every bit inverted), or "auto": decode both ways
+    and keep "inverted" only if it gives at least 5 frames with a valid CRC and at least twice as many as
+    "normal". The whole capture shares one
+    polarity: it is set by the wire under the probe (CAN-L current flows opposite to CAN-H), the coil
+    orientation and which side of the probe the transmitters are on."""
+    if polarity == "auto" and not auto_polarity:
+        a = score_capture(samples, threshold_ratio, sample_rate, bit_rate, polarity="normal")
+        b = score_capture(samples, threshold_ratio, sample_rate, bit_rate, polarity="inverted")
+        # switch only on clear evidence: at long range almost nothing decodes either way
+        return b if b["n_ok"] >= max(5, 2 * a["n_ok"]) else a
     frames, envelope, state, bursts = decode_frames(samples, N_BITS, threshold_ratio, sample_rate, bit_rate,
-                                                    auto_polarity)
+                                                    auto_polarity, invert_all=polarity == "inverted")
     for f in frames:
         f.update(score_frame(f["bits"]))
     total = lambda key: sum(f[key] for f in frames)
@@ -483,7 +498,7 @@ def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=B
     snr_db, _, _ = estimate_snr_db(envelope, bursts, sample_rate, bit_rate)
     out = dict(frames=frames, envelope=envelope, state=state, bursts=bursts, n_frames=len(frames),
                n_ok=total("ok"), n_perfect=total("perfect"), n_frame_errors=total("frame_error"),
-               n_inverted=total("inverted"),
+               n_inverted=total("inverted"), polarity="per-frame" if auto_polarity else polarity,
                snr_db=snr_db, duration_s=len(samples) / sample_rate, sample_rate=sample_rate, bit_rate=bit_rate)
     for key, n_key in (("errors", "n_bits"), ("errors_full", "n_bits_full"), ("errors_all", "n_all"),
                        ("errors_destuffed", "n_destuffed")):

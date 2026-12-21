@@ -61,7 +61,7 @@ def test_clopper_pearson():
     assert 0.016 < lo < 0.017 and 0.11 < hi < 0.12
 
 
-def synthetic_capture(bit_rate, sample_rate, n_frames=60, snr_amp=1000.0, seed=0):
+def synthetic_capture(bit_rate, sample_rate, n_frames=60, snr_amp=1000.0, seed=0, sign=1):
     """Test signal only (see the module docstring). Returns (iq, list of node IDs in order)."""
     rng = np.random.default_rng(seed)
     stream, nodes = [1] * 300, []
@@ -85,7 +85,7 @@ def synthetic_capture(bit_rate, sample_rate, n_frames=60, snr_amp=1000.0, seed=0
     t = np.arange(len(v)) / sample_rate
     noise_sd = 1.0 / snr_amp
     carrier = 4.0
-    iq = (carrier + v) * np.exp(1j * (2 * np.pi * 3e3 * t + 0.7))
+    iq = (carrier + sign * v) * np.exp(1j * (2 * np.pi * 3e3 * t + 0.7))
     iq += noise_sd * (rng.standard_normal(len(v)) + 1j * rng.standard_normal(len(v))) / np.sqrt(2)
     return iq.astype(np.complex64), nodes
 
@@ -102,6 +102,14 @@ def test_end_to_end_synthetic():
         assert r["snr_db"] > 10, (bit_rate, r["snr_db"])
         print(f"  synthetic {bit_rate / 1e3:.0f}k @ {fs / 1e6:g} MS/s: {r['n_frames']}/{len(nodes)} frames, "
               f"BER {r['ber_stuffed']:.4f}, SNR {r['snr_db']:.1f} dB")
+
+
+def test_inverted_capture():
+    # probe on CAN-L (or coil turned round): every spike has the opposite sign; auto polarity must find it
+    iq, nodes = synthetic_capture(500e3, 2e6, sign=-1)
+    r = ba.score_capture(iq)
+    assert r["polarity"] == "inverted" and r["errors_all"] == 0 and r["n_frames"] >= 0.95 * len(nodes)
+    assert ba.score_capture(iq, polarity="normal")["n_ok"] == 0
 
 
 if __name__ == "__main__":
