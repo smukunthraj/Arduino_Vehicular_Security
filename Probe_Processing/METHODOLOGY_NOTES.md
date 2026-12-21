@@ -75,10 +75,12 @@ data; the synthetic signal in `tests/` is used only to test the code.
      next SOF resumes after this frame's ACK slot, and every frame in the burst is decoded.
 6. **Capture polarity (new):** the sign of every spike depends on the wire under the probe (CAN-L current
    flows opposite to CAN-H), the coil orientation, and which side of the probe the transmitters are on.
-   Each capture is decoded both ways: normal (SOF = dip) and inverted (SOF = spike, all bits inverted).
-   Inverted is kept if it yields at least 5 frames with a valid CRC and at least twice as many as normal.
-   The decision uses only the frames' own CRCs, not the reference frames, and is stored per capture
-   (`polarity` column).
+   Every capture is decoded both ways: normal (SOF = dip) and inverted (SOF = spike, all bits inverted).
+   One polarity is then chosen **per placement** (CAN-H, CAN-L, centered), shared by all its distances and
+   trials, because the geometry sets it, not the distance. The choice is the polarity with more
+   valid-CRC frames summed over that placement's captures. It uses only the frames' own CRCs, not the
+   reference frames, and is stored per capture (`polarity` column). In the 2026-12-21 session the margin
+   was total: CAN-H inverted, CAN-L normal (1,104 against 0), centered inverted (6,096 against 0).
 7. **Reference frame:** the exact on-bus bits for each node are generated in software: SOF, ID, RTR, IDE,
    r0, DLC, data, CRC-15 (polynomial 0x4599), bit stuffing over SOF through CRC, then the CRC delimiter.
    Each decoded frame is scored against the node whose whole frame it matches best.
@@ -104,10 +106,12 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 - **Frame detection rate:** frames decoded divided by frames sent. "Sent" is the nominal 428.6 frames/s times
   the capture length (no monitor node logs the real count), so it is approximate within the boards'
   clock tolerance and any frames lost to transmit-buffer back-off.
-- **Envelope SNR:** `10 log10((P_active - P_idle) / P_idle)`. P_active is the mean squared deviation of the
-  envelope inside frame bursts, measured from the idle mean; P_idle is the envelope variance in the idle
-  gaps between frames, excluding 10 bits either side of each burst. It is measured from the gaps inside
-  each capture; there is no separate "bus idle" capture.
+- **Edge SNR:** `20 log10(S / N)` on the slope signal the decoder thresholds (smoothed first difference
+  of the envelope). S is the 90th percentile of slope peaks (either sign, above 3N) inside frame bursts;
+  N is the robust (MAD) standard deviation of the slope over the whole capture. With no signal it reads
+  about 12 dB (the largest noise peaks), so values near 12 dB mean "nothing detected". It replaces an
+  earlier variance-based envelope SNR, which was erratic (it ranged from -5 to +22 dB across five
+  back-to-back 0 mm captures with the same signal and noise).
 - **Chance level:** BER from scoring random bits the same way: 0.471 for the whole frame, 0.473 for
   ID-agnostic.
 
@@ -186,8 +190,12 @@ sweep.
   It is negligible at low BER.
 - **Frame detection rate uses the nominal send rate,** not a logged count.
 - **At large distances only the stronger frames are detected,** so BER there is conditional on detection.
-- **The SNR estimate is variance-based on the envelope.** In the October data it falls below 0 dB from
-  12 mm, while BER is still 0.15. Treat it as a relative trend versus distance, not an absolute link SNR.
+- **Edge SNR is a property of the decoder's slope signal,** not a link SNR at the antenna. Its floor with
+  no signal is about 12 dB.
+- **Receiver gain wanders slowly** (edge size varied by up to 2.5x within one 4 s capture, not explained by
+  the carrier level). Frames caught at a low point lose single-bit pulses below the detection threshold,
+  which is why 0 mm trials range from BER 2e-4 to 2e-2. A per-frame threshold was tried; it helped some
+  conditions and hurt others, so it was not adopted.
 - **1000k has only 2.4 samples per bit,** which limits performance at that rate.
 - **Probe position along the bus matters:** spike polarity depends on which side of the probe the
   transmitter is. All measurements use a position with every transmitter on one side. (This could also be
@@ -225,3 +233,32 @@ After `python Probe_Processing/run_experiment.py --analyze Probe_Processing/sess
 - Figures (vector PDF, 3.5 in wide): `figures/fig_ber_vs_distance`, `fig_snr_vs_distance`,
   `fig_ber_vs_bitrate`, `fig_ber_vs_placement`, `fig_waveform_overlay` (source frame named in
   `fig_waveform_overlay_source.txt`), `fig_raw_spectrum`.
+
+## 11. Session 2026-12-21 (500 kbit/s, distance + placement), measured
+
+Folder: `Probe_Processing/sessions/2026-12-21_1432`. 13 conditions, 5 captures of 4 s each (about 1,713 frames
+and 189,000 bits per capture). Probe on the bus stretch beyond the last transmitter, all boards on one side;
+coil orientation fixed for the whole session. All 3 boards were detected at about 428 frames/s.
+
+| Condition | Frames | BER stuffed [95% CI] | BER destuffed | FER | Edge SNR (dB) |
+|---|---|---|---|---|---|
+| CAN-H 0 mm | 8,564 | 4.8e-03 [4.6e-03, 4.9e-03] | 8.2e-04 | 0.165 | 29.4 |
+| CAN-H 2 mm | 8,562 | 1.1e-02 [1.1e-02, 1.1e-02] | 1.2e-02 | 0.399 | 20.7 |
+| CAN-H 4 mm | 8,564 | 1.7e-01 | 1.6e-01 | 0.991 | 14.7 |
+| CAN-H 5 mm | 4,917 (57% detected) | 0.41 (near chance 0.47) | 0.38 | 1.000 | 12.3 |
+| CAN-H 6, 8 mm | 422, 102 | 0.42, 0.41 | | 1.000 | 11.9 |
+| CAN-H 10-22 mm | 0-1 | not detected | | | |
+| CAN-L 5 mm | 8,566 | 6.2e-02 | 6.2e-02 | 0.888 | 16.8 |
+| centered 5 mm | 8,563 | 1.2e-02 [1.1e-02, 1.2e-02] | 1.2e-02 | 0.305 | 21.0 |
+
+How to read it:
+- **0 mm:** trials 1-2 gave BER 2e-4 and 4e-4; trials 3-5 gave 1.9e-2, 2.9e-3 and 1.6e-3, at the same
+  signal and noise. This is the receiver gain wander (section 8); the pooled 4.8e-3 includes it.
+- **Usable range on CAN-H at this spot was about 2-4 mm,** much shorter than October (decoding out to
+  15-18 mm). Noise was the same in every capture (slope noise 2.6-2.8 x 1e-3); the signal fell from about
+  30 dB to the 12 dB floor between 0 and 5 mm.
+- **Centered (21 dB) and CAN-L (17 dB) at 5 mm beat CAN-H at 5 mm (12 dB).** Physically, CAN-H and CAN-L
+  carry opposite currents. Between the wires their fields add; outside the pair they cancel more and more
+  with distance. So a pickup centred between the wires couples best. It is also possible that the coil's
+  angle or path changed while setting the CAN-H spacers. Before writing the CAN-H distance result as
+  final, decide whether to re-record it with a re-checked setup.

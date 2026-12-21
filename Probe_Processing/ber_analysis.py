@@ -462,6 +462,21 @@ def estimate_snr_db(envelope, bursts, sample_rate=PROBE_FS, bit_rate=BIT_RATE):
     return float(snr), active_var, idle_var
 
 
+def estimate_edge_snr_db(envelope, bursts):
+    """Edge SNR: 20 log10(edge strength / noise) on the slope signal the decoder thresholds. Edge strength =
+    90th percentile of the slope peaks (either sign, above 3x noise) inside frame bursts; noise = robust
+    (MAD) standard deviation of the slope over the whole capture. nan when fewer than 10 peaks are found."""
+    d = np.abs(edge_slope(envelope))
+    noise = 1.4826 * np.median(np.abs(edge_slope(envelope) - np.median(edge_slope(envelope))))
+    peaks, _ = find_peaks(d, height=3 * noise)
+    inside = np.zeros(len(peaks), dtype=bool)
+    for s, e in bursts:
+        inside |= (peaks >= s) & (peaks < e)
+    if inside.sum() < 10 or noise <= 0:
+        return float("nan")
+    return float(20 * np.log10(np.percentile(d[peaks[inside]], 90) / noise))
+
+
 def score_frame(bits):
     """All per-frame scores for one decoded frame (see the module docstring)."""
     f = {}
@@ -497,7 +512,7 @@ def score_capture(samples, threshold_ratio=1.5, sample_rate=PROBE_FS, bit_rate=B
         f.update(score_frame(f["bits"]))
     total = lambda key: sum(f[key] for f in frames)
     rate = lambda e, n: e / n if n else float("nan")
-    snr_db, _, _ = estimate_snr_db(envelope, bursts, sample_rate, bit_rate)
+    snr_db = estimate_edge_snr_db(envelope, bursts)
     out = dict(frames=frames, envelope=envelope, state=state, bursts=bursts, n_frames=len(frames),
                n_ok=total("ok"), n_perfect=total("perfect"), n_frame_errors=total("frame_error"),
                n_inverted=total("inverted"), polarity="per-frame" if auto_polarity else polarity,

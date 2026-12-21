@@ -284,7 +284,7 @@ def run_session(session, redo=None):
             i += 1
     finally:
         sdr.close()
-    print(f"\nDone for now. Analyze with:\n  python Probe_Processing/run_experiment.py --analyze {session}")
+    print(f"\nDone for now. Analyze with:\n  .venv/bin/python Probe_Processing/run_experiment.py --analyze {session}")
 
 
 # ---------------------------------------------------------------------------
@@ -302,16 +302,40 @@ def load_session(session):
         with open(meta_path) as f:
             meta = json.load(f)
         c = meta["condition"]
-        r = ba.score_capture(np.load(path), sample_rate=meta["sample_rate_hz"], bit_rate=c["bit_rate"])
-        for k in ("envelope", "state"):
-            r.pop(k)
+        iq = np.load(path)
+        both = {}
+        for pol in ("normal", "inverted"):
+            both[pol] = ba.score_capture(iq, sample_rate=meta["sample_rate_hz"], bit_rate=c["bit_rate"], polarity=pol)
+            for k in ("envelope", "state"):
+                both[pol].pop(k)
+        r = both["normal"]
+        r["_both"] = both
         r.update(meta=meta, path=path, key=meta["key"], trial=c["trial"], bit_rate=c["bit_rate"],
                  placement=c["placement"], distance_mm=c["distance_mm"], experiments=experiments_of(c))
         fw = meta["firmware"]
         r["frames_expected"] = len(fw["node_ids"]) * 1000 / fw["tx_period_ms"] * r["duration_s"]   # nominal send rate
         caps.append(r)
-        print(f"  {os.path.basename(path)}: {r['n_frames']} frames, BER {r['ber_stuffed']:.4f}")
-    return caps
+    return choose_polarity(caps)
+
+
+def choose_polarity(caps):
+    """One polarity per probe placement (wire), shared by all its distances and trials: the geometry sets it
+    (wire under the probe, coil orientation, side of the transmitters), not the distance. Chosen by the total
+    number of frames with a valid CRC over all of that placement's captures (ties -> normal)."""
+    out = []
+    for placement in sorted({c["placement"] for c in caps}):
+        group = [c for c in caps if c["placement"] == placement]
+        ok = {p: sum(c["_both"][p]["n_ok"] for c in group) for p in ("normal", "inverted")}
+        pol = "inverted" if ok["inverted"] > ok["normal"] else "normal"
+        print(f"  placement {placement}: polarity {pol} (valid-CRC frames: normal {ok['normal']}, inverted {ok['inverted']})")
+        for c in group:
+            chosen = dict(c["_both"][pol])
+            for k in ("meta", "path", "key", "trial", "bit_rate", "placement", "distance_mm", "experiments", "frames_expected"):
+                chosen[k] = c[k]
+            out.append(chosen)
+    for c in sorted(out, key=lambda c: (c["key"], c["trial"])):
+        print(f"  {os.path.basename(c['path'])}: {c['n_frames']} frames, BER {c['ber_stuffed']:.4f}")
+    return out
 
 
 def metric_row(row_type, caps, **ident):
@@ -456,7 +480,7 @@ def main():
     try:
         run_session(session, args.redo)
     except (KeyboardInterrupt, EOFError):
-        print(f"\nStopped. Continue later with:\n  python Probe_Processing/run_experiment.py --session {session}")
+        print(f"\nStopped. Continue later with:\n  .venv/bin/python Probe_Processing/run_experiment.py --session {session}")
 
 
 if __name__ == "__main__":
