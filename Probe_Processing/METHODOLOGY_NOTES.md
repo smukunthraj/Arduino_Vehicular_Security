@@ -48,7 +48,8 @@ section 11. Nothing here is simulated data; the synthetic signal in `tests/` is 
   are on the same side of it (e.g. between the last board and a terminating resistor). Reason: a
   transmitter's current flows from it toward both terminations, so the direction of the current past the
   probe, and therefore the sign of every spike, depends on which side of the probe the transmitter is.
-  Measured on 2026-12-21: with node 0x10 on the far side, 100% of its cleanly decoded frames came out
+  Measured on 2026-12-21 in diagnostic test captures before Session B (not part of either data set):
+  with node 0x10 on the far side, 100% of its cleanly decoded frames came out
   inverted, against 0% for 0x11 and 0x12, and its spikes were about 1.5x larger. `--check-sdr` reports
   this per node before a session.
 - Each capture is 4 s (about 1,700 frames, about 190,000 bits), recorded with continuous asynchronous USB
@@ -219,7 +220,11 @@ Folder: `Probe_Processing/sweeps/2026-10-16_1111` (raw captures), re-scored with
 
 Setup as recorded in `run_info.json`: 500 kbit/s, probe over CAN-H, 2.0 MS/s, 125 MHz, gain 20.7 dB (the
 script default; the gain was not logged at the time), 3 back-to-back captures of 1,048,576 samples
-(0.524 s) per distance. The decoder found about 97 frames/s. That sweep used an earlier version of the
+(0.524 s) per distance. The decoder found about 97 frames/s, from **two nodes only**: 0x11 every
+39.3 ms and 0x12 every 13.8 ms. Node 0x10 left no trace in any capture (every burst decodes as 0x11 or
+0x12, and there are no edges above 5x noise outside the decoded frames), so it was not transmitting; an
+inverted frame would still have formed a burst. The old sketches block until a USB serial monitor
+connects, a likely but unconfirmed cause. That sweep used an earlier version of the
 firmware, whose send period was not recorded, so no detection rate can be given for it. Polarity: normal
 for all captures (chosen per placement as in section 3; 444 valid-CRC frames normal against 0 inverted).
 

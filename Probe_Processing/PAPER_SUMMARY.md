@@ -47,8 +47,14 @@ placement.
 | **Sweep A** (2026-10-16) | BER and SNR versus distance | Probe over CAN-H at 0, 3, 6, 9, 10, 11, 12, 15 and 18 mm | 3 captures × 0.524 s; about 153 frames and 16,800 bits |
 | **Session B** (2026-12-21) | Repeatability at contact; probe placement | Probe over CAN-H at 0 and 2 mm; over CAN-H, over CAN-L, and centred between the wires at 5 mm | 5 captures × 4 s; about 8,560 frames and 945,000 bits |
 
-- Sweep A used an earlier version of the transmit firmware (same IDs and payload; the decoder found about
-  97 frames/s; its send period was not logged). Session B used the final firmware (428.6 frames/s).
+- Sweep A used an earlier version of the transmit firmware (same payload) and **only two nodes were
+  transmitting: 0x11 every 39.3 ms and 0x12 every 13.8 ms** (measured from the recordings; about 97
+  frames/s together, so about 75% of Sweep A's frames are from 0x12). Node 0x10 produced no activity at
+  all in any Sweep A recording: every detected burst decodes as a 0x11 or 0x12 frame, and there are no
+  edges above 5x noise outside them. An inverted 0x10 frame would still show up as a burst, so 0x10 was
+  silent, not dropped. A likely cause is that the old sketches wait for a USB serial connection before
+  sending; this was not recorded. Session B used the final firmware (all three nodes, 428.6 frames/s;
+  e.g. 571 frames from each node in the first 0 mm capture, all with the same polarity).
 - Distance is measured from the wire insulation (0 mm = touching).
 - Within a condition, captures were taken back to back without moving the probe.
 - All transmitting boards sat on one side of the probe along the bus. This matters because a transmitter's
