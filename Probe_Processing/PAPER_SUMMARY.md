@@ -112,6 +112,12 @@ generated frame **111/111 bits**.
   upper bound is about 3.7/N.
 - **Frame error rate (FER):** share of decoded frames with at least one wrong bit.
 - **Valid-CRC rate:** share of frames whose own CRC checks. This is independent of the reference frames.
+  Stuff bits are removed by position (the bit after five equal bits) without checking their value, and the
+  CRC delimiter is not checked, so a frame whose only errors are in stuff bits still passes. That is why
+  valid-CRC can exceed the error-free share: at Session B 0 mm, 89.1% valid CRC against 83.5% error-free.
+  The 486 frames (5.7%) in between all have their errors only in stuff bits; 484 have a single error, at
+  the first stuff bit (bit 5, after the SOF and the four leading 0s of the ID, all dominant). Their ID,
+  data and CRC are recovered correctly, but a standard CAN controller would reject them with a stuff error.
 - **Detection rate:** frames decoded ÷ frames sent (nominal 428.6 frames/s). Only available for Session B.
 - **Edge SNR:** 20·log10(S/N) on the slope signal the decoder thresholds.
   - S = 90th percentile of edge peaks inside frames.

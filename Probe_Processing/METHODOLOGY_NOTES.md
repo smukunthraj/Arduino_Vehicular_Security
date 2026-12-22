@@ -111,6 +111,12 @@ All metrics are computed per capture, then pooled per condition (sums of errors 
 - **Frame error rate (FER):** fraction of decoded frames with at least one wrong bit.
 - **Valid-CRC rate:** fraction of decoded frames whose own CRC verifies and whose ID and payload are known.
   This is an independent check that doesn't use the reference frame.
+  Stuff bits are removed by position (the bit after five equal bits) without checking their value, and the
+  CRC delimiter is not checked, so a frame whose only errors are in stuff bits still passes. That is why
+  valid-CRC can exceed the error-free share: at Session B 0 mm, 89.1% valid CRC against 83.5% error-free.
+  The 486 frames (5.7%) in between all have their errors only in stuff bits; 484 have a single error, at
+  the first stuff bit (bit 5, after the SOF and the four leading 0s of the ID, all dominant). Their ID,
+  data and CRC are recovered correctly, but a standard CAN controller would reject them with a stuff error.
 - **Frame detection rate:** frames decoded divided by frames sent. "Sent" is the nominal 428.6 frames/s times
   the capture length (no monitor node logs the real count), so it is approximate within the boards'
   clock tolerance and any frames lost to transmit-buffer back-off.
