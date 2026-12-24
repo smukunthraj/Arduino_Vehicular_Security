@@ -1,0 +1,5 @@
+capture: 0mm_1_probe.npy
+sof_sample: 17232
+node: 0x12
+errors: 0
+scope: None
